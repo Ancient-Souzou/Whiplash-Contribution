@@ -1,0 +1,16 @@
+{
+  "scope": "Exact-path extensions to the runtime asset-policy checker for this sharing layout; not title assets. Runtime behavior unchanged.",
+  "sha256": {
+    "trainer/crates/viper/menu/DejaVu-LICENSE": "7a083b136e64d064794c3419751e5c7dd10d2f64c108fe5ba161eae5e5958a93",
+    "trainer/crates/viper/menu/DejaVuSans.ttf": "7da195a74c55bef988d0d48f9508bd5d849425c1770dba5d7bfc6ce9ed848954",
+    "trainer/crates/viper/menu/DejaVuSans-Bold.ttf": "e6476c1b80502924294eed40894c5b18e06c181444ca953e5334262df9c27724",
+    "trainer/crates/viper/menu/menu.gfx": "a7c9c326d0ab21a08604e11d987b7c440b995136fcab8ff9ca02200725d268d8",
+    "trainer/crates/viper/menu/menu.swf": "3567a6090aafc4375908602221ead2fa108070b7baed9c0920956f216ad1b939",
+    "trainer/crates/viper/menu/Menu.hx": "bcb0113aac9a315607a699bdb52e9d0ef00a8087149cb98c301d97d3f25456e0",
+    "trainer/crates/viper/menu/MenuBuild.hx": "89fe794fd771cb9ba07f9d99fd1654df8d65c306f277a53b968837699be619ee",
+    "trainer/crates/viper/menu/swf2gfx.py": "5d6dca821105b4709cf91c764f037d56a10c24dd49f99577e51eba7cac380cd6",
+    "tools/rgp/rdf.py": "90cf61d8c36bec7ccce47802203aac1af34769552d0aac1397e7fbd220617f51",
+    "tools/rgp/rgp_pipelines.py": "9b5109e41ed785badccbeee9c9c2e612512e72950546ea940f336dc95446dfc7",
+    "tools/rgp/rgp_queues.py": "3448f96cdad44490c02813ee94a7c290064b67aaf358dea0638b3d98ecbd024a"
+  }
+}

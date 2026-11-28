@@ -1,0 +1,52 @@
+{
+  "runtime_build_local": "2026-11-28T11:30:53-06:00",
+  "runtime_source_files": 281,
+  "trainer_source_files": 53,
+  "source_stable_during_copy": true,
+  "rust_code_unchanged_except_line_endings": "Runtime/trainer code unchanged; xtask asset-policy exact-path list extended for optional assets/tools.",
+  "runtime_rust_files_newer_than_binary": 0,
+  "cargo_manifests_parsed_and_local_dependency_paths_checked": 19,
+  "binary_personal_paths_redacted": 255,
+  "pe_debug_records_removed": 3,
+  "executable_instruction_section_unchanged": true,
+  "known_local_identity_or_home_path_hits": 0,
+  "credential_or_account_sid_pattern_hits": 0,
+  "excluded": [
+    "original Git history/config",
+    "keys and store directories",
+    "trainer release workflow/scripts",
+    "unused store example",
+    "saves/cache/logs/captures",
+    "PDBs",
+    "game executables",
+    "trainer binaries"
+  ],
+  "preserved": [
+    "upstream author/license credits",
+    "API identifiers and functional GUIDs",
+    "synthetic test IP addresses",
+    "font license and font/UI assets",
+    "current runtime and local trainer Rust source"
+  ],
+  "limitations": [
+    "static privacy scan is not a guarantee of anonymity",
+    "GitHub publishing identity is separate",
+    "portable build helpers not compiled during packaging",
+    "no gameplay retest",
+    "not a complete security audit of trainer source"
+  ],
+  "functional_smoke_test": "passed: --version and run --help, exit 0",
+  "remote_published": false,
+  "packaging_policy_changes": [
+    "Exact-path optional asset/tool exceptions",
+    "Text size ceiling 704 KiB for unchanged current 649 KiB translator; content checks preserved"
+  ],
+  "verification": {
+    "runtime_smoke_checks": "--version and run --help passed",
+    "powershell_helpers": "all .ps1 files parsed without syntax errors",
+    "cargo_layout": "19 manifests parsed; relative dependencies exist",
+    "asset_policy": "7 Rust tests passed in a dependency-free harness extracted from the actual checker, including full sharing-tree coverage; no full Cargo test run",
+    "full_runtime_or_trainer_rebuild": false,
+    "gameplay_retest": false
+  }
+}

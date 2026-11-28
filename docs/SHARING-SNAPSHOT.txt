@@ -1,0 +1,32 @@
+Current sharing snapshot
+
+Runtime build selected: 2026-11-28T11:30:53-06:00 (America/Chicago).
+Runtime source files copied: 281.
+Local trainer build-closure files copied: 53.
+All current runtime and selected trainer Rust code is retained. Text was normalized
+to LF, with no functional Rust changes made for sharing. Packaging changes are
+limited to portable helpers, documentation, ignore/attribute rules and explicit
+exclusion of unrelated trainer distribution/store material.
+
+No original Git metadata was imported. A fresh local history uses a neutral
+contributor identity. That does not anonymize a GitHub account used for publishing.
+The prebuilt runtime is in the separate download, not committed to this source
+repository. Its diagnostic paths/debug metadata were sanitized, preserving its
+executable instruction section. This is a snapshot, not a source/binary build
+equivalence proof. The binary's help/version commands are smoke checks only.
+Trainer binaries/game executables are not redistributed: the user requested the
+modified trainer source. Generated UI movies/fonts required by that source are
+retained with the available source and license. No private signing keys are kept.
+
+The original active build, source, presets, saves and Git history were not edited.
+No automatic upstream download, repository publication or permission change is
+part of preparing this package. See README.md for build and testing limitations.
+
+Packaging integration: xtask/src/policy.rs adds exact-path allowlist entries for
+the optional trainer UI/fonts and the reviewed Python helper source. No runtime
+or trainer behavior was changed. Asset hashes are recorded in
+docs/OPTIONAL-COMPONENT-ASSETS.json. The original BCPack exception is retained.
+
+The asset checker text-size ceiling is raised from 640 to 704 KiB because the
+unchanged current shader translator is about 649 KiB. Type, content and encoded-
+data checks remain enabled; this is a tooling-only change, not a runtime fix.
