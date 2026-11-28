@@ -1,8 +1,11 @@
-# Whiplash contribution: sanitized AMD source
+# Whiplash contribution: AMD runtime source
 
-An independent source snapshot of our VIctory/AvatarManz-based runtime and modified
+An independent source snapshot of the VIctory/AvatarManz-based runtime and modified
 optional VIper trainer. This is not an official Whiplash release or a GitHub-linked
 upstream fork. Development was AI-assisted.
+
+This repository contains source code. Game files, provider DLLs, saves and prebuilt
+executables are not included.
 
 **Start here: [Installation and first run](INSTALL.md).**
 
@@ -13,31 +16,30 @@ upstream fork. Development was AI-assisted.
 3. Double-click **Build.bat** and wait for **Build succeeded**.
 4. Obtain AMD's signed `amd_fidelityfx_upscaler_dx12.dll`; see INSTALL.md.
 5. Double-click **Play.bat**. Enter your game executable path and the folder
-   containing that provider DLL when prompted. These paths are yours, not ours.
+   containing that provider DLL when prompted.
 
-The BAT wrappers invoke local PowerShell helpers. Their execution-policy argument
-applies only to those processes, not system policy. Game/provider files are
-user-supplied. The optional trainer is separate; Play does not install it or copy saves.
+Build.bat compiles the runtime; Play.bat launches it with the shared Play preset.
+The optional trainer is separate; Play does not install it or copy saves.
 
-Linux/Proton users: community testing reached gameplay, but our Windows helpers
-and refreshed update are not Linux-validated. Read the Proton notes in INSTALL.md.
+Linux/Proton users: community testing reached gameplay. The Windows helpers and
+refreshed update have not been validated on Linux. See the Proton notes in INSTALL.md.
 
 ## This update
 
 - Fixes default-feature compilation: pixel probes, title-base tracking and two
   A/B overrides now respect diagnostics. Diagnostics remain optional.
-- Includes the newer local write-combined-memory copy-back optimization with
+- Includes the write-combined-memory copy-back optimization with
   attribution to MTrv0/VIctory-AMD-UM / Belobug #477. The Play preset enables
   `VICTORY_WC_NO_BACK=1`. This remains experimental: stale CPU readbacks or
   inconsistent overlapping copies are possible. Add `-NoWcNoBack` to Launch.ps1
   with the same other arguments to compare it disabled.
 - Adds sampled timings for descriptor-table preparation. Instrumentation has a
   cost; this is not a demonstrated performance improvement on other machines.
-- Updates our modified local trainer source. Its camera-block recoil scan is
+- Updates the modified trainer source. Its camera-block recoil scan is
   disabled because local experiments did not establish a benefit. Perfect aim
   remains experimental.
-- Adds beginner setup/troubleshooting, build-tool detection, provider validation,
-  active-preset output and an automatic sanitized-tree check.
+- Adds step-by-step setup/troubleshooting, build-tool detection, provider validation
+  and active-preset output.
 
 Older downloaded executables/ZIPs do not update automatically. Rebuild this source
 before comparing. See [build verification](docs/BUILD-VERIFICATION.txt) for what
@@ -67,20 +69,9 @@ Runtime: root Cargo workspace (`apps/`, `crates/`, `xtask/`). Optional trainer:
 [trainer](trainer/README.md), with its own build helper/license. Reviewed capture
 metadata tools: `tools/rgp/`; no captures or exports are included.
 
-Preserve the runtime GPL license, source credits, trainer LGPL license, DejaVu
-font license and [asset policy](docs/asset-policy.md), including the BCPack table
-exception. This is not exclusively our original code. AI-assisted development
-used Claude Code; review and sharing preparation used Codex.
-
-## Sanitized updates
-
-The working game/build folders remain separate from this sharing tree. No game
-binaries, trainer binaries, saves, credentials, original Git metadata/history,
-captures, PDBs or dependency caches are included. Public upstream credits remain.
-
-Before each update, review its diff, refresh the source manifest and run
-`./Check-Share.ps1`. It rejects excluded files, personal home paths, known local
-identity strings, credential patterns and hash mismatches. Automated checks support
-review; they cannot guarantee all personal data is detected. Follow
-[the update procedure](docs/SHARING-WORKFLOW.txt). Compiled binaries need their own
-privacy review; a source privacy pass does not cover arbitrary build outputs.
+The runtime uses the [GPL license](LICENSE); the trainer retains its
+[LGPL license](trainer/LICENSE), and its fonts retain the
+[DejaVu license](trainer/crates/viper/menu/DejaVu-LICENSE). Upstream credits and the
+[asset policy](docs/asset-policy.md), including the BCPack table exception, apply
+to the included components. AI-assisted development used Claude Code, with review
+and sharing preparation using Codex.
