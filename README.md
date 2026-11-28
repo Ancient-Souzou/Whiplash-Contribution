@@ -1,80 +1,86 @@
-# Whiplash contribution: current local AMD source
+# Whiplash contribution: sanitized AMD source
 
-A sanitized snapshot of the contributor's current VIctory/AvatarManz-based runtime
-and modified local VIper trainer source. This repository is an independent source
-snapshot, not an official Whiplash build or a GitHub-linked upstream fork.
-Runtime build selected: 2026-11-28T11:30:53-06:00 (America/Chicago). Uncommitted source edits
-are included. Source and the prebuilt binary are snapshots, not an attestation of
-a reproducible source-to-binary build. Source may be newer than the executable.
+An independent source snapshot of our VIctory/AvatarManz-based runtime and modified
+optional VIper trainer. This is not an official Whiplash release or a GitHub-linked
+upstream fork. Development was AI-assisted.
 
-## Contents
+**Start here: [Installation and first run](INSTALL.md).**
 
-- Runtime Cargo workspace at the repository root (`apps/`, `crates/`, `xtask/`).
-- `trainer/`: optional modified local trainer/SDK/runtime/patcher source, with
-  its own license and local build helper. Not the original distribution bundle.
-- `presets/current-amd.json` and `Launch.ps1`: portable current play configuration.
-- `tools/rgp/`: reviewed capture-metadata tools, without captures or exports.
-- `docs/SHARING-SNAPSHOT.txt` and `docs/PRIVACY-REPORT.json`: scope and checks.
-- `README.upstream.md`: inherited historical documentation, not current results.
+## Quick start on Windows
 
-## Notable work and status
+1. Install Rust and Microsoft C++ Build Tools with a Windows SDK; see INSTALL.md.
+2. Use **Code -> Download ZIP**, extract it and open the folder containing Cargo.toml.
+3. Double-click **Build.bat** and wait for **Build succeeded**.
+4. Obtain AMD's signed `amd_fidelityfx_upscaler_dx12.dll`; see INSTALL.md.
+5. Double-click **Play.bat**. Enter your game executable path and the folder
+   containing that provider DLL when prompted. These paths are yours, not ours.
 
-Unaligned instance-list views: the opt-in AMD descriptor fix covers staging,
-per-list and twin views. A local follow-up no longer showed the original
-disappearance with the forced-LOD/fade workarounds disabled. This does not fix
-all streaming/LOD transitions or establish behavior on NVIDIA.
+The BAT wrappers invoke local PowerShell helpers. Their execution-policy argument
+applies only to those processes, not system policy. Game/provider files are
+user-supplied. The optional trainer is separate; Play does not install it or copy saves.
 
-LDS initialization/cache corrections and current rendering/memory/guard/journal
-work are retained. Upstream ports retain their original attribution.
-Loop-cap folding is experimental/off: large offline compiler improvements did
-not produce an FPS improvement in the tested CPU-bound stationary scene.
-The shared descriptor-table cache is experimental/off: the recorded address-
-and content-keyed comparisons did not establish a performance improvement.
-Foliage depth-test bypass remains an enabled workaround, not a repaired pyramid.
-RT, water/lighting, distant foliage, long-session behavior and optional trainer
-features need more testing. This is not a stable release or a 30 FPS claim.
+Linux/Proton users: community testing reached gameplay, but our Windows helpers
+and refreshed update are not Linux-validated. Read the Proton notes in INSTALL.md.
+
+## This update
+
+- Fixes default-feature compilation: pixel probes, title-base tracking and two
+  A/B overrides now respect diagnostics. Diagnostics remain optional.
+- Includes the newer local write-combined-memory copy-back optimization with
+  attribution to MTrv0/VIctory-AMD-UM / Belobug #477. The Play preset enables
+  `VICTORY_WC_NO_BACK=1`. This remains experimental: stale CPU readbacks or
+  inconsistent overlapping copies are possible. Add `-NoWcNoBack` to Launch.ps1
+  with the same other arguments to compare it disabled.
+- Adds sampled timings for descriptor-table preparation. Instrumentation has a
+  cost; this is not a demonstrated performance improvement on other machines.
+- Updates our modified local trainer source. Its camera-block recoil scan is
+  disabled because local experiments did not establish a benefit. Perfect aim
+  remains experimental.
+- Adds beginner setup/troubleshooting, build-tool detection, provider validation,
+  active-preset output and an automatic sanitized-tree check.
+
+Older downloaded executables/ZIPs do not update automatically. Rebuild this source
+before comparing. See [build verification](docs/BUILD-VERIFICATION.txt) for what
+was actually tested. No newly compiled executable is published by this update.
+
+## Existing fixes and limits
+
+The opt-in unaligned instance-list descriptor work covers staging, per-list and
+twin views. Local AMD follow-up no longer showed the original disappearance with
+forced-LOD/fade workarounds disabled. This does not repair every streaming/LOD
+transition or establish NVIDIA behavior. `VICTORY_CULL_NO_HIZ=1` remains a foliage
+depth-test workaround, not a repaired depth pyramid.
+
+LDS initialization/cache corrections and other rendering/memory/guard/journal
+changes remain included. Loop-cap folding and the shared descriptor-table cache
+remain experimental/off; earlier comparisons did not establish an FPS gain.
+RT, lighting/water, distant foliage, long sessions and optional trainer features
+need more testing. No stable-release, minimum-RAM or 30 FPS guarantee is established.
 
 Recorded local test PC: i7-13700K, 96 GB RAM, RX 7900 XTX 24 GB, Windows 11 Pro
-build 26200. Historical inherited README hardware/results refer to upstream.
+build 26200. The inherited [upstream README](README.upstream.md) covers other
+hardware/results and older launchers; use INSTALL.md for this package.
 
-## Build and run
+## Contents and attribution
 
-Install the toolchain selected by `rust-toolchain.toml` and MSVC x64 C++ tools /
-Windows SDK. In an x64 MSVC developer shell run `./Build-Diagnostics.ps1`.
-The helper uses locked dependencies, disables PDB output and remaps local build
-paths. It was syntax-checked, not run as a new compilation during packaging.
-Future build outputs still need their own privacy review before publication.
+Runtime: root Cargo workspace (`apps/`, `crates/`, `xtask/`). Optional trainer:
+[trainer](trainer/README.md), with its own build helper/license. Reviewed capture
+metadata tools: `tools/rgp/`; no captures or exports are included.
 
-PowerShell: `./Launch.ps1 -GameExe <your-executable> -FidelityFxDir <your-provider>`.
-An optional `-VictoryExe` selects a separately downloaded runtime and `-DataRoot`
-selects fresh local cache/state storage. Defaults use the contributor preset:
-Series X, FSR 4K performance output, RT off, no frame generation. This differs
-from the project's 1440p/RT-on research target. No saves are migrated/copied.
-The FSR provider, system runtime dependencies and game files are user-supplied.
+Preserve the runtime GPL license, source credits, trainer LGPL license, DejaVu
+font license and [asset policy](docs/asset-policy.md), including the BCPack table
+exception. This is not exclusively our original code. AI-assisted development
+used Claude Code; review and sharing preparation used Codex.
 
-For the optional trainer use `trainer/Build-Local.ps1`; see its README. It builds
-the trainer mod then the patcher. No trainer/game patch is installed automatically.
+## Sanitized updates
 
-## Attribution, privacy and distribution
+The working game/build folders remain separate from this sharing tree. No game
+binaries, trainer binaries, saves, credentials, original Git metadata/history,
+captures, PDBs or dependency caches are included. Public upstream credits remain.
 
-Runtime derives from VIctory and the AvatarManz fork, with integrated community
-changes. Preserve `LICENSE`, source credits and `docs/asset-policy.md` (including
-the separately documented BCPack format-table exception). The trainer retains
-its LGPL license and DejaVu font licensing. These components are not relicensed
-as exclusively the contributor's work. Development was AI-assisted with Claude
-Code; review and privacy packaging used Codex.
-
-No original Git history/config, keys, store/publisher, patched game executables,
-saves, credentials, captures, machine snapshots, PDBs or dependency caches are
-included. A new optional local Git history contains only this sanitized snapshot
-and neutral contributor metadata. Public upstream attribution remains.
-Compiled runtime downloads belong in Releases; source belongs in this tree.
-
-Packaging integration: xtask/src/policy.rs adds exact-path allowlist entries for
-the optional trainer UI/fonts and the reviewed Python helper source. No runtime
-or trainer behavior was changed. Asset hashes are recorded in
-docs/OPTIONAL-COMPONENT-ASSETS.json. The original BCPack exception is retained.
-
-The asset checker text-size ceiling is raised from 640 to 704 KiB because the
-unchanged current shader translator is about 649 KiB. Type, content and encoded-
-data checks remain enabled; this is a tooling-only change, not a runtime fix.
+Before each update, review its diff, refresh the source manifest and run
+`./Check-Share.ps1`. It rejects excluded files, personal home paths, known local
+identity strings, credential patterns and hash mismatches. Automated checks support
+review; they cannot guarantee all personal data is detected. Follow
+[the update procedure](docs/SHARING-WORKFLOW.txt). Compiled binaries need their own
+privacy review; a source privacy pass does not cover arbitrary build outputs.

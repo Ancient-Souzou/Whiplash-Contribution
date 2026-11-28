@@ -16,6 +16,37 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  share-check:
+    name: Sanitized source gate
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - name: Check privacy patterns and reviewed file hashes
+        shell: pwsh
+        run: ./Check-Share.ps1
+
+  build-runtime:
+    name: Build runtime (${{ matrix.mode }})
+    needs: share-check
+    runs-on: windows-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [default, diagnostics]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+      - name: Build both feature configurations through the portable helper
+        shell: pwsh
+        run: |
+          if ('${{ matrix.mode }}' -eq 'default') {
+            ./Build-Diagnostics.ps1 -NoDiagnostics
+          } else {
+            ./Build-Diagnostics.ps1
+          }
+
   clippy:
     name: Clippy
     runs-on: windows-latest
@@ -52,7 +83,7 @@ jobs:
       - run: cargo test --workspace --all-features --locked -- --test-threads=1
 
   check:
-    needs: [clippy, test-default, test-diagnostics]
+    needs: [clippy, test-default, test-diagnostics, share-check, build-runtime]
     if: always()
     runs-on: windows-latest
     timeout-minutes: 60
@@ -61,6 +92,8 @@ jobs:
         run: |
           if ('${{ needs.clippy.result }}' -ne 'success' -or
               '${{ needs.test-default.result }}' -ne 'success' -or
-              '${{ needs.test-diagnostics.result }}' -ne 'success') {
+              '${{ needs.test-diagnostics.result }}' -ne 'success' -or
+              '${{ needs.share-check.result }}' -ne 'success' -or
+              '${{ needs.build-runtime.result }}' -ne 'success') {
             exit 1
           }

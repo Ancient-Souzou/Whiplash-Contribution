@@ -78,6 +78,7 @@ mod entities;
 mod meshprobe;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod sizewatch;
+#[cfg(all(windows, feature = "diagnostics"))]
 mod probe;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod trap;
@@ -124,8 +125,11 @@ mod watch;
 mod texback;
 mod treecount;
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "diagnostics"))]
 pub use entities::set_title_base;
+/// Title-base tracking is used only by diagnostic probes.
+#[cfg(all(windows, not(feature = "diagnostics")))]
+pub fn set_title_base(_base: usize) {}
 pub use host::on_failure;
 
 /// Whether `switch` is on now, if it is one of those `VICTORY_AB` turns on and
@@ -147,6 +151,8 @@ pub fn frames_begun() -> u64 {
 }
 #[cfg(windows)]
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
+#[cfg(windows)]
+pub use shadow::title_memory_write_combined;
 #[cfg(windows)]
 pub use watch::{
     kernel_writing, title_memory_allocated, title_memory_freed, title_memory_reading, title_memory_remapped,

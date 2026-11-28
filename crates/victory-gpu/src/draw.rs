@@ -3777,7 +3777,10 @@ impl State {
             gphase.next("tables: new table, slots and views made");
             TABLE_COUNTS[1].fetch_add(1, Ordering::Relaxed);
             TABLE_COUNTS[2].fetch_add(u64::from(n), Ordering::Relaxed);
-            let Some(first) = host.dynamic(n).or_else(|| crate::host::wait_for_slots(|| host.dynamic(n))) else {
+            // One new table in 8 is timed by part (`TABLE_NS`, the host's line).
+            let sample = TABLE_SAMPLE.fetch_add(1, Ordering::Relaxed) % 8 == 0;
+            let whole = sample.then(std::time::Instant::now);
+            let Some(first) = timed(sample, 0, || host.dynamic(n).or_else(|| crate::host::wait_for_slots(|| host.dynamic(n)))) else {
                 // No room: the draw must not run with the title's own
                 // offsets (slots never made for it); `bind` drops it.
                 made.push((slot, u32::MAX));
@@ -3797,9 +3800,11 @@ impl State {
             // which may lie over slots shaders pick by index, only the ones
             // the shader names.)
             if let Some(title) = title_first {
-                for k in (0..n).filter(|&k| n <= 64 || group.entry(k).is_some()) {
-                    host.slot_tabled(title + k);
-                }
+                timed(sample, 1, || {
+                    for k in (0..n).filter(|&k| n <= 64 || group.entry(k).is_some()) {
+                        host.slot_tabled(title + k);
+                    }
+                });
             }
             let list_views = crate::descriptor::host::list_views();
             if self.recording == 0 {
@@ -3814,8 +3819,8 @@ impl State {
                 // A view this list has made before: its descriptor copied,
                 // and nothing more if nothing changed in the list since.
                 if list_views
-                    && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
-                    && let Some(mut listed) = host.make_listed(recording, words, index)
+                    && let Some(words) = timed(sample, 7, || crate::descriptor::record_at(table + u64::from(k) * 32))
+                    && let Some(mut listed) = timed(sample, 2, || host.make_listed(recording, words, index))
                 {
                     TABLE_COUNTS[3].fetch_add(1, Ordering::Relaxed);
                     let kind = group
@@ -3831,7 +3836,7 @@ impl State {
                             }
                         } else if let Some(view) = crate::descriptor::host::listed_view(recording, words) {
                             TESTED_DEPTH.set((tested.0, false));
-                            readable(list, kind, &view);
+                            timed(sample, 3, || readable(list, kind, &view));
                             let depth = TESTED_DEPTH.get().1;
                             TESTED_DEPTH.set((tested.0, tested.1 || depth));
                             if kind == ResourceType::Srv {
@@ -3847,10 +3852,12 @@ impl State {
                         && listed.tabled != Some((title + k, kind.is_some()))
                     {
                         listed.tabled = Some((title + k, kind.is_some()));
-                        host.texture_slot_tabled(title + k, kind.is_some());
-                        if kind.is_some() {
-                            host.mirror_after(list, title + k, table + u64::from(k) * 32);
-                        }
+                        timed(sample, 4, || {
+                            host.texture_slot_tabled(title + k, kind.is_some());
+                            if kind.is_some() {
+                                host.mirror_after(list, title + k, table + u64::from(k) * 32);
+                            }
+                        });
                     }
                     if was != (listed.ready, listed.tabled) {
                         crate::descriptor::host::note_listed(recording, words, listed);
@@ -3858,7 +3865,7 @@ impl State {
                     continue;
                 }
                 let used = group.entry(k);
-                match crate::descriptor::view(table + u64::from(k) * 32) {
+                match timed(sample, 5, || crate::descriptor::view(table + u64::from(k) * 32)) {
                     Some(View::Constant(address, size)) => {
                         // Renderer port 5: title memory in place is the
                         // card's to read where it is; nothing is copied.
@@ -3884,7 +3891,7 @@ impl State {
                         host.constant_at(index, &buffer, gpu, size);
                     }
                     Some(view) => {
-                        host.make_at(index, &view);
+                        timed(sample, 5, || host.make_at(index, &view));
                         if crate::descriptor::host::is_texture_view(&view)
                             && let Some(t) = textures.get_mut(k as usize)
                         {
@@ -3894,7 +3901,7 @@ impl State {
                             selected.binary_search(&k).ok().and_then(|_| view_kind(&view))
                         });
                         if let Some(kind) = kind {
-                            readable(list, kind, &view);
+                            timed(sample, 3, || readable(list, kind, &view));
                         }
                         // The title's slot is a table's: out of the queue
                         // of textures picked by index if the draw read it
@@ -3904,10 +3911,12 @@ impl State {
                         if let Some(title) = title_first
                             && crate::descriptor::host::is_texture_view(&view)
                         {
-                            host.texture_slot_tabled(title + k, kind.is_some());
-                            if kind.is_some() {
-                                host.mirror_after(list, title + k, table + u64::from(k) * 32);
-                            }
+                            timed(sample, 4, || {
+                                host.texture_slot_tabled(title + k, kind.is_some());
+                                if kind.is_some() {
+                                    host.mirror_after(list, title + k, table + u64::from(k) * 32);
+                                }
+                            });
                         }
                     }
                     None => {
@@ -3917,6 +3926,9 @@ impl State {
                         }
                     }
                 }
+            }
+            if let Some(whole) = whole {
+                TABLE_NS[6].fetch_add(whole.elapsed().as_nanos() as u64 * 8, Ordering::Relaxed);
             }
             let heap_id = std::ptr::from_ref(heap) as usize;
             if !(shareable && crate::table_cache::offer(shared_key, first, n, textures)) {
@@ -5088,8 +5100,11 @@ mod record_hash_tests {
 /// narrowly), and the next step is to find which.
 fn serial(list: &HostList) {
     static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let on = crate::ab::pick("VICTORY_SERIAL")
-        .unwrap_or_else(|| *ENV.get_or_init(|| std::env::var_os("VICTORY_SERIAL").is_some_and(|v| v == "1")));
+    let on = || *ENV.get_or_init(|| std::env::var_os("VICTORY_SERIAL").is_some_and(|v| v == "1"));
+    #[cfg(feature = "diagnostics")]
+    let on = crate::ab::pick("VICTORY_SERIAL").unwrap_or_else(on);
+    #[cfg(not(feature = "diagnostics"))]
+    let on = on();
     if on {
         // SAFETY: an open list; a UAV barrier on no resource in particular.
         unsafe { list.list.ResourceBarrier(&[crate::indirect::uav_barrier()]) };
@@ -5103,4 +5118,21 @@ static TABLE_COUNTS: [AtomicU64; 4] = [AtomicU64::new(0), AtomicU64::new(0), Ato
 /// The fresh-table counts since the last call, zeroed.
 pub(crate) fn take_table_counts() -> [u64; 4] {
     std::array::from_fn(|i| TABLE_COUNTS[i].swap(0, Ordering::Relaxed))
+}
+
+/// Sampled time (ns, scaled to all tables) in parts of making new tables:
+/// slots taken, title slots marked, listed views copied, `readable`, texture
+/// slots' bookkeeping, views looked up and made, the whole table, records read.
+pub(crate) static TABLE_NS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+static TABLE_SAMPLE: AtomicU64 = AtomicU64::new(0);
+
+#[inline(always)]
+fn timed<T>(on: bool, part: usize, f: impl FnOnce() -> T) -> T {
+    if !on {
+        return f();
+    }
+    let t = std::time::Instant::now();
+    let r = f();
+    TABLE_NS[part].fetch_add(t.elapsed().as_nanos() as u64 * 8, Ordering::Relaxed);
+    r
 }

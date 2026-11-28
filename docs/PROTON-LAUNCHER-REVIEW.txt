@@ -1,0 +1,19 @@
+Reviewed supplied victory-proton script, 2026-11-28
+SHA256: 94c852ec400e2742fde5f0c985c8afc84601584c236ef8279c7b791eefd45b8f
+
+Static code review only; not executed or redistributed here.
+Source identifies datingesp-hash/victory-proton as its patch upstream.
+
+profile_add (line 127): NAME URL BRANCH [VAR=VALUE ...] entries.
+profile_vars (304): merges profile values with AMD defaults.
+export_profile_vars (313): existing environment values win.
+build (831): cargo xwin build --release -p victory --target ... plus passed arguments.
+run_game (1124 onward): update then build with no explicit diagnostics feature.
+launch: exports profile values, configures Proton, sandbox, cache/state and logs.
+
+The supplied script does not read presets/current-amd.json. Its command
+./victory-proton -p ancient-souzou selects that profile, not our Play.bat.
+A profile/configuration file was not supplied, so its exact effective VICTORY
+values are not established. One original log explicitly reports JOIN_COPIES off.
+No blanket claim is made that all flags were off, or that the wrapper caused the
+reported memory pressure. Follow-up tests must record commit and effective flags.

@@ -301,15 +301,19 @@ fn aim_at(g: &Game<'_>, on: bool) {
     if let (true, Ok(me)) = (on, me) {
         let _ = me.clear_recoil();
     }
-    if on && r != 0 {
+    // The camera-block scan (amplitude 0, shake interval 10 min) did not change the kick (runs
+    // 13:09, 13:19): off, so nothing is written into game memory for no gain.
+    if on && r != 0 && AIM_SHAKE_SCAN {
         aim_shake_scan(r);
     } else if !on {
         aim_shake_unscan();
     }
 }
 
-/// Camera recoil-shake amplitudes the scan zeroed: (address, original bits). Home thread only.
-static mut AIM_ZEROED: Vec<(usize, u32)> = Vec::new();
+/// Camera recoil-shake words the scan changed: (address, original bits, new bits). Home thread only.
+static mut AIM_ZEROED: Vec<(usize, u32, u32)> = Vec::new();
+/// Whether perfect aim runs the camera-block scan.
+const AIM_SHAKE_SCAN: bool = false;
 /// Whether the scan ran since perfect aim was switched on.
 static AIM_SCANNED: AtomicUsize = AtomicUsize::new(0);
 
@@ -320,7 +324,7 @@ fn aim_shake_unscan() {
     }
     // SAFETY: only the home thread (menu events and ticks) touches AIM_ZEROED.
     let zeroed = unsafe { &mut *core::ptr::addr_of_mut!(AIM_ZEROED) };
-    for &(at, was) in zeroed.iter() {
+    for &(at, was, _) in zeroed.iter() {
         unsafe { viper::__private::rt::engine::wr::<u32>(at, was) };
     }
     viper::log!("perfect aim: {} recoil shake amplitudes restored", zeroed.len());
@@ -365,18 +369,25 @@ fn aim_shake_scan(weapon: usize) {
             if w(4) != 0
                 && w(0xc) != 0
                 && w(0xc) != w(4)
+                && w(0xc) != u32::MAX
                 && (1..=2_000).contains(&w(0x14))
                 && (0.05..=10.0).contains(&amp)
                 && finite(f(0x1c))
-                && finite(f(0x20))
+                // Every real block of the 12:46 run ends in -1.0 (bits 0xBF80_0000); the junk did not.
+                && w(0x20) == 0xBF80_0000
+                // Its blocks of another layout (+0xC = -1, +0x14 = 1) are left alone too.
+                && w(0x14) >= 10
             {
                 found += 1;
                 if found <= 40 {
                     let words: Vec<String> = (0..9).map(|i| alloc::format!("{:08x}", w(4 * i))).collect();
                     viper::log!("perfect aim: camera block at {b:#x}: {} (amplitude {amp})", words.join(" "));
                 }
-                if zeroed.len() < 256 {
-                    zeroed.push((b + 0x18, w(0x18)));
+                if zeroed.len() < 512 {
+                    // Amplitude 0, and MinTimeBetweenRecoilShakes 10 minutes: at most one (silent)
+                    // shake starts per weapon, whatever the shake reads its strength from.
+                    zeroed.push((b + 0x18, w(0x18), 0));
+                    zeroed.push((b + 0x14, w(0x14), 600_000));
                 }
             }
         }
@@ -385,10 +396,10 @@ fn aim_shake_scan(weapon: usize) {
     // More matches than weapons can have camera blocks means the shape test is matching other data:
     // then change nothing (zeroing 512 junk matches crashed the game, 2026-11-28 11:21).
     if (1..=256).contains(&found) {
-        for &(at, _) in zeroed.iter() {
-            unsafe { wr::<u32>(at, 0) };
+        for &(at, _, new) in zeroed.iter() {
+            unsafe { wr::<u32>(at, new) };
         }
-        viper::log!("perfect aim: scan done, {found} camera blocks, amplitudes zeroed");
+        viper::log!("perfect aim: scan done, {found} camera blocks, amplitudes zeroed, shake interval 10 min");
     } else {
         zeroed.clear();
         viper::log!("perfect aim: scan done, {found} matches: none changed (too many to be camera blocks, or none)");

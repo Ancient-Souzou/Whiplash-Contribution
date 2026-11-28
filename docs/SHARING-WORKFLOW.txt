@@ -1,0 +1,25 @@
+Sanitized repository update procedure
+
+1. Read current remote main and preserve its history. Do not force-push.
+2. Copy reviewed source changes into a separate sharing tree. Never push the
+   original working checkout, its Git history/configuration, or game folder.
+3. Review all changed text/assets. Preserve licenses and public attribution.
+   Remove personal paths, names, IP/account identifiers, credentials, saves,
+   logs, captures and build outputs. Preserve functional API identifiers/tests.
+4. Keep trainer publishing/store/keys and unrelated distributor files excluded.
+5. Run appropriate builds/checks. Distinguish compilation from gameplay testing.
+   Linux/Proton results need separate verification.
+6. Recompute docs/SOURCE-MANIFEST.json SHA256 entries for all reviewed files
+   except the manifest itself. Refresh PRIVACY-REPORT.json. Do not silently
+   approve an unreviewed file just to make its hash pass.
+7. Run Check-Share.ps1; it must pass. Unknown identifiers/secrets still need
+   diff review: this static scan cannot guarantee anonymity.
+8. Upload only the reviewed tree. Verify the remote Git tree matches the local
+   reviewed snapshot and main points to the intended new commit.
+9. Source ZIPs must use this same scrubbed list, without .git or targets.
+   Executables need their own binary-path/debug/metadata review. A source scan
+   does not authorize uploading an unreviewed executable.
+
+The gate skips .git, target and __pycache__ during local checks; none may enter
+an upload. No tester raw logs or machine-specific captures belong in this repo.
+The publishing GitHub account/commit identity is separate from source privacy.

@@ -1,0 +1,31 @@
+Refreshed source verification -- 2026-11-28
+
+Runtime, Rust 1.98.1 + Windows MSVC x64 and Windows SDK:
+- Optimized diag profile, default features: PASS.
+- Optimized diag profile, diagnostics enabled: PASS.
+- Both feature modes passed through the updated Build-Diagnostics.ps1 helper.
+- Runtime --version and --help smoke checks: PASS.
+
+Optional modified trainer:
+- Build-Local.ps1 compiled the freestanding trainer DLL, then the patcher with
+  that mod/config embedded: PASS. No game was patched or launched.
+
+Source includes the newer local WC_NO_BACK and descriptor-table timing work.
+The Play preset now enables WC_NO_BACK. Default-feature gating fixes are retained.
+Existing unused-code warnings remain. No strict Clippy -D warnings pass, full
+Cargo test-suite pass, Linux/Proton validation or gameplay retest is claimed.
+The diag profile is optimized but differs from the release profile's LTO settings;
+release-profile success is not inferred from the diag-profile checks.
+
+Launch.ps1 parses cleanly and its settings-only mode was checked with the normal
+preset and WC_NO_BACK disabled. Full game/provider integration was not run here.
+The supplied victory-proton was read only; see PROTON-LAUNCHER-REVIEW.txt.
+
+The new CI gate checks source privacy/hashes and builds both feature modes.
+Existing upstream Clippy/test jobs remain; their success has not been established.
+The old prebuilt ZIP is not a fresh executable of this update. Build this source.
+
+Additional source checks: cargo test --offline --locked -p xtask: 9 passed.
+Removed an obsolete documented RT switch identified by that check.
+Sharing gate: clean tree passes; six synthetic bad-input cases are rejected.
+Provider validation rejects a missing DLL before a game process is launched.

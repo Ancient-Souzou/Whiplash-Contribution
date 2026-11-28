@@ -2904,6 +2904,7 @@ fn late_most() -> usize {
     // lists in the air (`VICTORY_LATE_WAIT_FEW_LISTS`, 8) in its phases, so
     // one run measures the card near step with the title against the usual
     // room (tree blinking: calmer at 8 lists, 2026-11-26).
+    #[cfg(feature = "diagnostics")]
     if crate::ab::pick("VICTORY_LATE_WAIT_FEW") == Some(true) {
         static FEW: OnceLock<usize> = OnceLock::new();
         return *FEW.get_or_init(|| {
@@ -9796,6 +9797,13 @@ impl Meter {
             let refused = BUDGET_NOTES[0].swap(0, Ordering::Relaxed) as f64 / frames;
             let biggest = BUDGET_NOTES[1].swap(0, Ordering::Relaxed);
             let [t_known, t_new, t_slots, t_listed] = crate::draw::take_table_counts().map(|c| c as f64 / frames);
+            let [n_slots, n_marked, n_listed, n_readable, n_texture, n_views, n_whole, n_records] =
+                std::array::from_fn::<f64, 8, _>(|i| crate::draw::TABLE_NS[i].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
+            tracing::info!(
+                "new descriptor tables, ms a frame (all threads, sampled 1 in 8): {n_whole:.1} whole = slots taken {n_slots:.1}, title slots marked {n_marked:.1}, records read {n_records:.1}, listed views copied {n_listed:.1}, views looked up and made {n_views:.1}, readable {n_readable:.1}, texture slots' bookkeeping {n_texture:.1}"
+            );
+            let wc_left = crate::shadow::WC_LEFT.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
+            tracing::info!("write-combined title memory (VICTORY_WC_NO_BACK): {wc_left:.1} MB a frame of shader writes left on the card, not copied back");
             let ([c_hit, c_kept, c_refused, c_aged], c_held) = crate::table_cache::take_counts();
             let [c_hit, c_kept, c_refused, c_aged] = [c_hit, c_kept, c_refused, c_aged].map(|c| c as f64 / frames);
             tracing::info!(
