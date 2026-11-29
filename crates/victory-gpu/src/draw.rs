@@ -444,10 +444,39 @@ fn argument_copies(first: &std::sync::Arc<crate::shadow::Shadow>) -> Vec<(u64, I
     live.iter().map(|s| (s.id(), s.buffer.clone())).collect()
 }
 
+/// `VICTORY_SAMPLE_MASK=1` (off by default; A/B-able): draws under an
+/// `OMSetSampleMaskX` mask that leaves pixels out take their pipeline's
+/// masked twin (`crate::pipeline::host_pipeline_masked`), whose pixel shader
+/// discards those pixels. The title cross-fades an object's levels of detail
+/// with complementary masks; without this both levels draw every pixel.
+/// (VIctory-NVIDIA `0938dd9`.) Off: nothing is translated or made for it.
+pub(crate) fn sample_mask_on() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_SAMPLE_MASK") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SAMPLE_MASK").is_some_and(|v| v != "0"))
+}
+
+/// Draws and mesh dispatches that took a masked twin ([`sample_mask_on`]),
+/// since the start (logged at powers of two).
+static MASKED_DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The pixels of each 2x2 quad an `OMSetSampleMaskX` mask keeps: bit `i` is
+/// sample 0 of pixel `i` (16 mask bits a pixel; host targets have one
+/// sample). `None` when it keeps all four.
+fn quad_pixels(mask: u64) -> Option<u32> {
+    let pixels = (0..4).fold(0, |m, i| m | (((mask >> (16 * i)) & 1) as u32) << i);
+    (pixels != 0xf).then_some(pixels)
+}
+
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
     pipeline: usize,
+    /// `OMSetSampleMaskX`'s mask when it leaves samples out (`None`: all).
+    sample_mask: Option<u64>,
     /// View heap, sampler heap.
     heaps: [usize; 2],
     graphics: Vec<Root>,
@@ -1115,6 +1144,22 @@ impl State {
         };
     }
 
+    /// `OMSetSampleMaskX(mask)`: the mask later draws are made under
+    /// ([`State::pixel_mask`]).
+    pub(crate) fn set_sample_mask(&mut self, mask: u64) {
+        self.sample_mask = (mask != u64::MAX).then_some(mask);
+    }
+
+    /// The pixels of each 2x2 quad the sample mask keeps, as the masked
+    /// pixel shaders read them (`victory_shader::emit::USER_PIXEL_MASK`).
+    /// `None` when it keeps all four, or with `VICTORY_SAMPLE_MASK` off.
+    fn pixel_mask(&self) -> Option<u32> {
+        if !sample_mask_on() {
+            return None;
+        }
+        quad_pixels(self.sample_mask?)
+    }
+
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
         self.pipeline = pipeline as usize;
     }
@@ -1405,6 +1450,9 @@ impl State {
             #[cfg(not(feature = "diagnostics"))]
             return 0;
         }
+        if kind == victory_shader::emit::USER_PIXEL_MASK {
+            return self.pixel_mask().unwrap_or(0xf);
+        }
         // All of every group, unless the dispatch says otherwise.
         if kind == victory_shader::emit::USER_DISPATCH_THREADS_X {
             return 0;
@@ -1528,7 +1576,23 @@ impl State {
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return false;
         }
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        // Under a sample mask (`VICTORY_SAMPLE_MASK=1`): the pipeline whose
+        // pixel shader discards the pixels it leaves out, once made (the
+        // plain one meanwhile).
+        let masked = self
+            .pixel_mask()
+            .and_then(|_| crate::pipeline::host_pipeline_masked(self.pipeline as This));
+        if masked.is_some() {
+            let n = MASKED_DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if n.is_power_of_two() {
+                tracing::warn!(
+                    n,
+                    pixels = format_args!("{:#06b}", self.pixel_mask().unwrap_or(0xf)),
+                    "sample mask: draws that took their pipeline's masked twin"
+                );
+            }
+        }
+        let Some(p) = masked.or_else(|| crate::pipeline::host_pipeline(self.pipeline as This)) else {
             return false;
         };
         if p.compute || p.mesh != mesh {
@@ -2009,8 +2073,14 @@ impl State {
             return false;
         };
         let key = (std::ptr::from_ref(heap) as usize, address.unwrap_or(0));
-        let (index, shadow) = match self.root_uav_slots.get(&key) {
-            Some((index, shadow)) => (*index, address.zip(shadow.clone())),
+        // (A known slot's copy is borrowed, not cloned: VIctory-NVIDIA #801.)
+        let index = match self.root_uav_slots.get(&key) {
+            Some((index, shadow)) => {
+                if let Some((a, s)) = address.zip(shadow.as_ref()) {
+                    ready(a, s);
+                }
+                *index
+            }
             None => {
                 let shadow = address.and_then(|a| find(a).map(|s| (a, s)));
                 let Some(index) = host.dynamic(1).or_else(|| crate::host::wait_for_slots(|| host.dynamic(1))) else {
@@ -2032,14 +2102,13 @@ impl State {
                 if shadow.is_none() {
                     host.null_raw_uav_at(index);
                 }
-                self.root_uav_slots
-                    .insert(key, (index, shadow.as_ref().map(|(_, s)| s.clone())));
-                (index, shadow)
+                if let Some((a, s)) = &shadow {
+                    ready(*a, s);
+                }
+                self.root_uav_slots.insert(key, (index, shadow.map(|(_, s)| s)));
+                index
             }
         };
-        if let Some((a, s)) = &shadow {
-            ready(*a, s);
-        }
         let handle = host.gpu_handle(index);
         // SAFETY: an open list; the slot is in the bound view heap.
         unsafe {
@@ -2080,16 +2149,23 @@ impl State {
             std::ptr::from_ref(heap) as usize,
             address.unwrap_or(0) | u64::from(biased) << 63,
         );
-        let (index, shadow) = match self.root_srv_slots.get(&key) {
-            Some((index, shadow)) => (*index, address.zip(shadow.clone())),
+        // As for root descriptors (`root_view`): all that is left of the
+        // buffer is brought up to date. The first 1 MiB only left what lay
+        // past it stale (most mesh vertex streams reach further). (A known
+        // slot's copy is borrowed, not cloned: VIctory-NVIDIA #801.)
+        let index = match self.root_srv_slots.get(&key) {
+            Some((index, shadow)) => {
+                if let Some((a, s)) = address.zip(shadow.as_ref()) {
+                    s.refresh(list, a, s.left(a));
+                }
+                *index
+            }
             None => {
                 let shadow = address.and_then(|a| crate::shadow::find(a, 1).map(|s| (a, s)));
                 let Some(index) = host.dynamic(1).or_else(|| crate::host::wait_for_slots(|| host.dynamic(1))) else {
                     return false;
                 };
                 self.dynamic.push((key.0, index, 1));
-                self.root_srv_slots
-                    .insert(key, (index, shadow.as_ref().map(|(_, s)| s.clone())));
                 match &shadow {
                     Some((a, s)) => {
                         // SAFETY: a live buffer.
@@ -2114,15 +2190,13 @@ impl State {
                     }
                     None => host.null_raw_at(index),
                 }
-                (index, shadow)
+                if let Some((a, s)) = &shadow {
+                    s.refresh(list, *a, s.left(*a));
+                }
+                self.root_srv_slots.insert(key, (index, shadow.map(|(_, s)| s)));
+                index
             }
         };
-        // As for root descriptors (`root_view`): all that is left of the
-        // buffer is brought up to date. The first 1 MiB only left what lay
-        // past it stale (most mesh vertex streams reach further).
-        if let Some((a, s)) = &shadow {
-            s.refresh(list, *a, s.left(*a));
-        }
         let handle = host.gpu_handle(index);
         // SAFETY: an open list; the slot is in the bound view heap.
         unsafe {
@@ -2943,7 +3017,7 @@ impl State {
         // It may write the arguments a window holds clamped.
         self.window = None;
         #[cfg(feature = "diagnostics")]
-        if crate::pipeline::is_skipped(self.pipeline as This) {
+        if crate::pipeline::is_skipped(self.pipeline as This) && !self.water_miss_kept() {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             crate::pipeline::note_drop(self.pipeline as This);
             return;
@@ -3018,9 +3092,17 @@ impl State {
         }
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        // (No groups: a reflections' resolve wrote nothing, and its hold
+        // would work on the image's earlier contents.)
+        let empty = x == 0 || y == 0 || z == 0;
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
             && crate::ambient::on()
-            && self.ambient(list, p, role)
+            && if role == crate::ambient::Role::Reflect && empty {
+                crate::ambient::note_reflect(crate::ambient::ReflectNote::Empty);
+                false
+            } else {
+                self.ambient(list, p, role)
+            }
         {
             self.host_pipeline = 0;
             self.host_roots[1] = 0;
@@ -3030,41 +3112,202 @@ impl State {
         }
     }
 
+    /// Which surfaces a dispatch of the ray-miss program `p` is for: its
+    /// first root constant (`crate::ambient::MISS_OPAQUE`, `MISS_ALPHA`;
+    /// water's is 2). `u32::MAX` if not known.
+    fn miss_layer(&self, p: &HostPipeline) -> u32 {
+        let Some(t) = p.stages.first().map(|s| s.translated()) else {
+            return u32::MAX;
+        };
+        t.used
+            .iter()
+            .find(|u| u.root == RootType::Constants)
+            .and_then(|u| match self.roots_ref(true).get(usize::from(u.slot)) {
+                Some(Root::Constants(c)) => c.first().copied(),
+                _ => None,
+            })
+            .unwrap_or(u32::MAX)
+    }
+
+    /// `VICTORY_RAY_MISS_WATER=1` (off, A/B-able): a skipped ray-miss program
+    /// (the ray-miss skip, `VICTORY_SKIP_PIPELINES=06bb6e728c7c99bf`) still
+    /// runs for water. Without it the water's reflection image is never
+    /// written with rays off and keeps old content: the stepped blocks that
+    /// stick to the camera and drag across the water (2026-11-27 22:58: every
+    /// upscaler; clean with the structure builder on). For water the sky's
+    /// light is the right thing to reflect; the skip stays for the opaque and
+    /// alpha layers (eyes glowing, blue floors).
+    #[cfg(feature = "diagnostics")]
+    fn water_miss_kept(&self) -> bool {
+        // With the reflections' fix (`VICTORY_REFLECT_FIX`) every layer's
+        // ray-miss program runs: the stand-in follows the opaque one.
+        if crate::ambient::fix_now()
+            && !crate::pipeline::builder_runs()
+            && crate::pipeline::host_pipeline(self.pipeline as This).is_some_and(|p| {
+                p.compute && p.stages.first().and_then(|s| s.shader.ambient) == Some(crate::ambient::Role::Miss)
+            })
+        {
+            once!("the ray-miss program runs for every layer (VICTORY_REFLECT_FIX)");
+            return true;
+        }
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let on = crate::ab::pick("VICTORY_RAY_MISS_WATER")
+            .unwrap_or_else(|| *ON.get_or_init(|| std::env::var_os("VICTORY_RAY_MISS_WATER").is_some_and(|v| v == "1")));
+        if !on || crate::pipeline::builder_runs() {
+            return false;
+        }
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            return false;
+        };
+        if !p.compute || p.stages.first().and_then(|s| s.shader.ambient) != Some(crate::ambient::Role::Miss) {
+            return false;
+        }
+        let layer = self.miss_layer(&p);
+        let kept = layer != crate::ambient::MISS_OPAQUE && layer != crate::ambient::MISS_ALPHA && layer != u32::MAX;
+        if kept {
+            once!(layer, "the ray-miss program runs for water (VICTORY_RAY_MISS_WATER)");
+        }
+        kept
+    }
+
     /// The stand-in for the indirect light after a dispatch of `p`
     /// (`crate::ambient`). Whether it recorded anything.
     fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
-        use crate::ambient::{AIR, DEPTH, LIGHT, RADIANCE, Role, Views};
+        use crate::ambient::{
+            AIR, DEPTH, LIGHT, MISS_DEPTH, MISS_LIGHT, MissNote, RADIANCE, REFLECTIONS, REFLECTIONS_FLOAT,
+            REFLECTIONS_PACKED, ReflectNote, Role, Views,
+        };
         let Some(t) = p.stages.first().map(|s| s.translated()) else {
             return false;
         };
-        let entry = |kind: ResourceType, at: (u8, u32)| self.table_view(t, true, kind, at);
-        let at = match role {
-            Role::Resolve => LIGHT,
-            Role::Radiance => RADIANCE,
-            Role::Air => AIR,
+        // Which surfaces the miss program's rays are of (its first root
+        // constant): water's reflections are left as they are (the depth
+        // here is of what lies under it).
+        let layer = match role {
+            Role::Miss => self.miss_layer(p),
+            _ => 0,
         };
-        let image = entry(ResourceType::Uav, at);
+        // The alpha layer only with VICTORY_AMBIENT_SPECULAR_ALPHA=1: its pixels
+        // are of transparent surfaces (glass, foam, wakes on water) and the
+        // depth read is the opaque one behind them; outdoors on water that is
+        // the bottom, the reflected direction is wrong and the estimate dark
+        // (play session 2026-11-27: dark patches on the water around a boat).
+        let alpha_too = std::env::var("VICTORY_AMBIENT_SPECULAR_ALPHA").is_ok_and(|v| v.trim() == "1");
+        if role == Role::Miss
+            && !(layer == crate::ambient::MISS_OPAQUE || (alpha_too && layer == crate::ambient::MISS_ALPHA))
+        {
+            crate::ambient::note_miss(MissNote::Water);
+            return false;
+        }
+        let entry = |kind: ResourceType, at: (u8, u32)| self.table_view(t, true, kind, at);
+        // Every image a reflections' resolve writes through a table, once a
+        // pipeline: where its reflections really are.
+        if role == Role::Reflect && crate::ambient::reflect_views_new(self.pipeline as u64) {
+            for u in t.used.iter().filter(|u| u.kind == ResourceType::Uav && u.root == RootType::Table) {
+                let at = (u.slot, u.table_offset_dwords);
+                let desc = entry(ResourceType::Uav, at).map(|(desc, _)| desc);
+                crate::ambient::note_reflect_view(&p.name, at.0, at.1, desc.as_ref());
+            }
+        }
+        let image = match role {
+            Role::Resolve => entry(ResourceType::Uav, LIGHT),
+            Role::Radiance => entry(ResourceType::Uav, RADIANCE),
+            Role::Air => entry(ResourceType::Uav, AIR),
+            Role::Miss => entry(ResourceType::Uav, MISS_LIGHT),
+            // The first of the places that holds a 2D image of their kind.
+            Role::Reflect => REFLECTIONS.iter().find_map(|&at| {
+                entry(ResourceType::Uav, at).filter(|(d, _)| {
+                    matches!(d.Format.0, REFLECTIONS_PACKED | REFLECTIONS_FLOAT)
+                        && d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                })
+            }),
+        };
         let depth = match role {
             Role::Resolve => entry(ResourceType::Srv, DEPTH),
-            Role::Radiance | Role::Air => image,
+            Role::Miss => entry(ResourceType::Srv, MISS_DEPTH),
+            Role::Radiance | Role::Air | Role::Reflect => image,
+        };
+        // The rays' image alone, for a miss program whose tables hold no depth
+        // of the picture (`crate::ambient::without_depth`).
+        let without_depth = |of: &D3D12_RESOURCE_DESC, image: D3D12_GPU_DESCRIPTOR_HANDLE| {
+            role == Role::Miss
+                && of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                && of.Format.0 == 26
+                && crate::ambient::without_depth(list, &Views {
+                    image,
+                    depth: image,
+                    size: [of.Width as u32, of.Height],
+                    slices: 1,
+                    depth_size: [of.Width as u32, of.Height],
+                    format: of.Format.0,
+                })
         };
         let (Some((of, image)), Some((seen, depth))) = (image, depth) else {
             once!(?role, "no stand-in for the indirect light: other tables");
-            return false;
+            // With the image and no depth: the light around, without a
+            // direction, if that is asked for.
+            let bound = image.is_some_and(|(of, image)| without_depth(&of, image));
+            if role == Role::Miss {
+                crate::ambient::note_miss(if bound { MissNote::Bound } else { MissNote::NotReady });
+            }
+            if role == Role::Reflect {
+                crate::ambient::note_reflect(ReflectNote::Other);
+            }
+            return bound;
         };
         // (R32_UINT holding R9G9B9E5; R11G11B10_FLOAT.)
-        let format = if role == Role::Resolve { 42 } else { 26 };
+        let format = match role {
+            Role::Resolve => 42,
+            // (Either kind: found by it above.)
+            Role::Reflect => of.Format.0,
+            _ => 26,
+        };
         let volume = of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
-        if of.Format.0 != format || (seen.Width, seen.Height) != (of.Width, of.Height) || volume != (role == Role::Air) {
+        // The miss program's image is of half the picture's size, its depth
+        // (32-bit) of the whole.
+        let sizes = match role {
+            Role::Miss => {
+                use windows::Win32::Graphics::Dxgi::Common::{
+                    DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DXGI_FORMAT_R32_FLOAT,
+                    DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32G8X24_TYPELESS,
+                };
+                matches!(
+                    seen.Format,
+                    DXGI_FORMAT_R32_TYPELESS
+                        | DXGI_FORMAT_R32_FLOAT
+                        | DXGI_FORMAT_D32_FLOAT
+                        | DXGI_FORMAT_R32G8X24_TYPELESS
+                        | DXGI_FORMAT_D32_FLOAT_S8X24_UINT
+                ) && seen.Width >= of.Width
+                    && seen.Height >= of.Height
+                    && seen.Width <= of.Width * 4
+            }
+            _ => (seen.Width, seen.Height) == (of.Width, of.Height),
+        };
+        if of.Format.0 != format || !sizes || volume != (role == Role::Air) {
             once!(?role, format = of.Format.0, "no stand-in for the indirect light: another image");
+            // The image is the rays', the depth found is not the picture's.
+            if without_depth(&of, image) {
+                crate::ambient::note_miss(MissNote::Bound);
+                return true;
+            }
+            if role == Role::Miss {
+                crate::ambient::note_miss(MissNote::NotReady);
+            }
             return false;
         }
-        crate::ambient::after(list, role, &Views {
+        let ran = crate::ambient::after(list, role, &Views {
             image,
             depth,
             size: [of.Width as u32, of.Height],
             slices: u32::from(of.DepthOrArraySize),
-        })
+            depth_size: [seen.Width as u32, seen.Height],
+            format: of.Format.0,
+        });
+        if ran && role == Role::Miss {
+            crate::ambient::note_miss(MissNote::Ran(layer));
+        }
+        ran
     }
 
     /// The view a shader of the bound pipeline reads through a table, at
@@ -3657,22 +3900,22 @@ impl State {
             let Some(host) = heap.host() else {
                 continue;
             };
-            let mut selected: Vec<u32> = group
-                .indexed
-                .iter()
-                .map(|index| {
-                    let constant = self.user_value(
-                        compute,
-                        index.constant_slot,
-                        RootType::Constants,
-                        index.constant_dword,
-                    );
-                    // The shader adds i32 byte offsets and shifts by 5.
-                    index.byte_offset.wrapping_add(constant << index.shift) / 32
-                })
-                .collect();
-            selected.sort_unstable();
-            selected.dedup();
+            // (On the stack up to 16: VIctory-NVIDIA #801.)
+            let mut selected: Few<u32, 16> = Few::default();
+            for index in &group.indexed {
+                let constant = self.user_value(
+                    compute,
+                    index.constant_slot,
+                    RootType::Constants,
+                    index.constant_dword,
+                );
+                // The shader adds i32 byte offsets and shifts by 5.
+                selected.push(index.byte_offset.wrapping_add(constant << index.shift) / 32);
+            }
+            if selected.len() > 1 {
+                selected.sort_unstable();
+                selected.dedup();
+            }
             let n = (group.max_dword / 8).max(selected.last().copied().unwrap_or(0)) + 1;
             let last = table.checked_add(u64::from(n - 1) * 32);
             if n > crate::descriptor::host::DYNAMIC
@@ -3746,7 +3989,7 @@ impl State {
                         readable(list, u.kind, &view);
                     }
                 }
-                for k in selected {
+                for &k in selected.iter() {
                     if group.entry(k).is_some() {
                         continue;
                     }
@@ -4248,7 +4491,7 @@ impl State {
         let mut phase = crate::timeline::span("indirect: checks and lookups");
         // Skip before the argument clamp can mutate the indirect buffer.
         #[cfg(feature = "diagnostics")]
-        if crate::pipeline::is_skipped(self.pipeline as This) {
+        if crate::pipeline::is_skipped(self.pipeline as This) && !self.water_miss_kept() {
             crate::pipeline::note_drop(self.pipeline as This);
             return false;
         }
@@ -4470,7 +4713,7 @@ impl State {
         let stamp = if kind == DISPATCH { crate::host::rtstamps::before(&list.list) } else { None };
         unsafe {
             list.list.ExecuteIndirect(
-                &signature,
+                signature,
                 max,
                 &bounded,
                 at,
@@ -4501,6 +4744,19 @@ impl State {
             self.buffers_written();
         } else {
             self.drew(list, Some(p));
+        }
+        // The stand-in for reflections after the program that gives rays
+        // that found nothing the sky (`crate::ambient`, `Role::Miss`), and
+        // the hold after the reflections' resolves (`Role::Reflect`).
+        if kind == DISPATCH
+            && let Some(role @ (crate::ambient::Role::Miss | crate::ambient::Role::Reflect)) =
+                p.stages.first().and_then(|s| s.shader.ambient)
+            && crate::ambient::on()
+        {
+            if self.ambient(list, p, role) {
+                self.host_pipeline = 0;
+                self.host_roots[1] = 0;
+            }
         }
         // The scratch buffer stays readable as arguments: the next draw of
         // the window reads it with no barrier, and the next clamp moves it
@@ -4556,12 +4812,27 @@ mod thread_tests {
 /// The host command signature for one argument of `kind` with records
 /// `stride` bytes apart (no root arguments, so no root signature), made
 /// once.
-fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
-    static MADE: std::sync::Mutex<Vec<((u32, u32), ID3D12CommandSignature)>> =
+/// Each thread keeps the ones it used: no lock and no AddRef/Release per
+/// ExecuteIndirect (VIctory-NVIDIA #801); the signatures live for the run.
+fn host_signature(kind: u32, stride: u32) -> Option<&'static ID3D12CommandSignature> {
+    thread_local! {
+        static MINE: std::cell::RefCell<Vec<((u32, u32), &'static ID3D12CommandSignature)>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+    if let Some(s) = MINE.with(|m| m.borrow().iter().find(|(k, _)| *k == (kind, stride)).map(|(_, s)| *s)) {
+        return Some(s);
+    }
+    let s = host_signature_made(kind, stride)?;
+    MINE.with(|m| m.borrow_mut().push(((kind, stride), s)));
+    Some(s)
+}
+
+fn host_signature_made(kind: u32, stride: u32) -> Option<&'static ID3D12CommandSignature> {
+    static MADE: std::sync::Mutex<Vec<((u32, u32), &'static ID3D12CommandSignature)>> =
         std::sync::Mutex::new(Vec::new());
     let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((_, s)) = made.iter().find(|(k, _)| *k == (kind, stride)) {
-        return Some(s.clone());
+        return Some(*s);
     }
     let argument = D3D12_INDIRECT_ARGUMENT_DESC {
         Type: D3D12_INDIRECT_ARGUMENT_TYPE(kind as i32),
@@ -4586,8 +4857,8 @@ fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
         once!(error = %e, kind, stride, "host command signature refused");
         return None;
     }
-    let signature = signature?;
-    made.push(((kind, stride), signature.clone()));
+    let signature: &'static ID3D12CommandSignature = Box::leak(Box::new(signature?));
+    made.push(((kind, stride), signature));
     Some(signature)
 }
 
@@ -4654,6 +4925,28 @@ impl<T: Copy, const N: usize> Few<T, N> {
                 self.many.extend_from_slice(&self.few);
             }
             self.many.push(what);
+        }
+    }
+
+    /// As `Vec::dedup` (VIctory-NVIDIA #801).
+    fn dedup(&mut self)
+    where
+        T: PartialEq,
+    {
+        if self.many.is_empty() {
+            if self.len <= 1 {
+                return;
+            }
+            let mut write = 1;
+            for read in 1..self.len {
+                if self.few[read] != self.few[write - 1] {
+                    self.few[write] = self.few[read];
+                    write += 1;
+                }
+            }
+            self.len = write;
+        } else {
+            self.many.dedup();
         }
     }
 }
@@ -5031,6 +5324,22 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::staging_budget_per_frame;
+
+    /// `OMSetSampleMaskX`'s 16 sample bits a pixel, as the masked pixel
+    /// shaders' four quad bits (sample 0 of each pixel).
+    #[test]
+    fn a_sample_mask_is_read_by_each_pixels_first_sample() {
+        use super::quad_pixels;
+        assert_eq!(quad_pixels(u64::MAX), None);
+        assert_eq!(quad_pixels(0x0001_0001_0001_0001), None);
+        assert_eq!(quad_pixels(0), Some(0));
+        assert_eq!(quad_pixels(0x0000_0000_0000_ffff), Some(0b0001));
+        assert_eq!(quad_pixels(0xffff_ffff_ffff_0000), Some(0b1110));
+        assert_eq!(quad_pixels(0x0000_ffff_ffff_0000), Some(0b0110));
+        assert_eq!(quad_pixels(0xffff_0000_0000_ffff), Some(0b1001));
+        // Samples other than a pixel's first do not count.
+        assert_eq!(quad_pixels(0xfffe_fffe_fffe_fffe), Some(0));
+    }
 
     #[test]
     fn staging_budget_scales_with_vram_budget() {

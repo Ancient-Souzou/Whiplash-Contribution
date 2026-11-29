@@ -1,41 +1,38 @@
 {
-  "snapshot": "2026-11-28-refresh-1",
+  "snapshot": "2026-11-29-refresh-1",
   "distribution": "source only",
-  "source_privacy_gate": "Check-Share.ps1 required before upload",
-  "runtime_default_features_build": "passed: diag profile, Rust 1.98.1, Windows MSVC x64",
-  "runtime_diagnostics_build": "passed: diag profile through updated helper",
-  "trainer_build": "passed: local trainer DLL and embedded-mod patcher; not installed",
+  "selected_local_build_time": "2026-11-29T03:03:50.364261-06:00",
+  "source_stable_during_capture": true,
+  "scrub_gate": "scripts/Check-Share.ps1 required before publication",
+  "runtime_builds": "Windows optimized diag profile, with and without diagnostics: passed",
+  "trainer_build": "modified trainer DLL and patcher: passed, not installed",
+  "targeted_shader_tests": "8 passed; detailed RX 7900 XTX and WARP results reviewed",
+  "dashboard_tests": "4 passed; simulated preview visually reviewed",
   "gameplay_retest": false,
   "linux_proton_retest": false,
-  "original_prebuilt_download": "11:30 snapshot; not replaced by this source update",
-  "source_changes": [
-    "new local WC_NO_BACK and descriptor-table timing",
-    "four diagnostics feature-gating fixes",
-    "modified local trainer: camera scan disabled",
-    "portable helpers and documentation",
-    "sharing gate and CI build matrix"
-  ],
   "excluded": [
     "original Git history/config",
-    "game/provider/trainer binaries",
-    "saves, cache, captures, logs, PDBs",
-    "trainer keys, store and publishing scripts"
+    "game/provider/trainer executables and binaries",
+    "splash media",
+    "saves, caches, captures, logs, PDBs",
+    "trainer keys/store/publishing scripts"
   ],
   "preserved": [
-    "upstream credits and licenses",
-    "functional API identifiers and synthetic test data",
-    "explicitly reviewed font/UI assets and BCPack format tables"
+    "upstream source credits/licenses",
+    "functional identifiers and synthetic test data",
+    "explicitly reviewed source assets"
   ],
+  "dashboard_assets": "Generated from official DejaVu 2.37 Sans Mono Bold; font, license and generator included",
   "limitations": [
-    "static scan cannot identify every unknown personal identifier or secret",
-    "compiled binaries require separate metadata/path review",
-    "GitHub publishing identity is separate from source privacy",
-    "no full test-suite or strict Clippy pass is claimed"
+    "static privacy checks do not guarantee all unknown personal data or secrets are detected",
+    "compiled binaries require separate review",
+    "GitHub account identity is separate from source privacy",
+    "not a source-to-binary reproducibility or gameplay claim"
   ],
   "sharing_gate": {
     "result": "passed",
-    "files": 354,
-    "negative_tests": "passed: UTF8/UTF16 personal paths, credential, private key, modified hash, excluded executable"
+    "files": 370
   },
-  "xtask_tests": "9 passed, including repository asset policy and documented-switch consistency"
+  "repository_tooling_tests": "9 passed",
+  "layout": "root Rust workspace retained; helpers in scripts, guides in docs, example config in presets, xtask in tools"
 }

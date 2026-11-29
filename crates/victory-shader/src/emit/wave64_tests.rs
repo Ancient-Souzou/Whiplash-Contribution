@@ -1285,11 +1285,16 @@ const DS_READ_B32: u8 = 0x36;
 
 /// The wave size `native` lowers to on a host of 32-lane waves.
 fn flag_wave(native: &NativeProgram) -> Option<u32> {
+    wave_on(native, 32)
+}
+
+/// The wave size `native` lowers to on a host whose waves have at most `host_wave` lanes.
+fn wave_on(native: &NativeProgram, host_wave: u32) -> Option<u32> {
     let p = crate::spill::build(native).expect("build");
     let st = structure::structure(&p).expect("structure");
     let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
     let io = io::raise(&p, native).expect("io::raise");
-    let was = lower::TEST_HOST_WAVE.replace(Some(32));
+    let was = lower::TEST_HOST_WAVE.replace(Some(host_wave));
     let lowered = lower::lower(&lower::Parts {
         native,
         p: &p,
@@ -1373,4 +1378,25 @@ fn both_host_waves_observe_the_lds_flag_after_the_join() {
         }
     }
     eprintln!("all 14 flag dispatches passed on a 32-lane hardware adapter");
+}
+
+/// A select on a lane mask held as a number takes the lane's own bit of it, so the program
+/// needs the console's lanes, as one reading the mask through a guard or as data does. It was
+/// lowered without them: with no wave size a host of 64-lane waves (ours) could run the wave32
+/// program in waves of 64, and lanes 32-63 took bits past the 32-bit mask; a debug build
+/// stopped on the assertion in `cross_lane` (VIctory-NVIDIA e399f15).
+#[test]
+fn a_select_on_a_mask_held_as_a_number_keeps_the_consoles_lanes() {
+    let words = [
+        0xBEEA_03FF, // s_mov_b32 vcc_lo, 0x55555555 (every other lane)
+        0x5555_5555,
+        0x7E0A_0281, // v_mov_b32 v5, 1
+        0x0200_0A80, // v_cndmask_b32 v0, 0, v5, vcc_lo
+        0x38 << 26 | 0x1C << 18,
+        0x80 << 24 | 2 << 16, // buffer_store_dword v0, off, s[8:11], 0
+    ];
+    // 64 threads in console waves of 32: two console waves, and no LDS
+    let native = native_of(&words, false, 64);
+    assert_eq!(wave_on(&native, 64), Some(32), "on a host of 64-lane waves");
+    assert_eq!(wave_on(&native, 32), Some(32), "on a host of 32-lane waves");
 }

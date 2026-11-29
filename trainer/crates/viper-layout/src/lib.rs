@@ -23,7 +23,7 @@ pub mod game;
 /// `"VIPRLNK1"`, the first eight bytes of the [`Link`] block.
 pub const LINK_MAGIC: u64 = u64::from_le_bytes(*b"VIPRLNK1");
 /// Bumped whenever [`Link`] or [`IMPORTS`] change.
-pub const ABI_VERSION: u32 = 2;
+pub const ABI_VERSION: u32 = 4;
 /// Export name of the [`Link`] block in a mod DLL.
 pub const LINK_EXPORT: &str = "VIPER_LINK";
 /// Export name of the hook entry the patcher points [`game::Build::input_dispatch`] at.
@@ -159,6 +159,12 @@ imports! {
     FLUSH_FILE_BUFFERS = "api-ms-win-core-file-l1-1-0.dll" ! "FlushFileBuffers",
     CLOSE_HANDLE = "api-ms-win-core-handle-l1-1-0.dll" ! "CloseHandle",
     GET_MODULE_FILE_NAME_W = "api-ms-win-core-libraryloader-l1-2-0.dll" ! "GetModuleFileNameW",
+    // Memory map queries (safe scans of the game's memory).
+    VIRTUAL_QUERY_EX = "api-ms-win-core-memory-l1-1-0.dll" ! "VirtualQueryEx",
+    // Host functions the game does not import (watchpoints: threads, contexts, an exception
+    // handler) are looked up through these; the runtime forwards both to Windows.
+    GET_MODULE_HANDLE_A = "api-ms-win-core-libraryloader-l1-2-0.dll" ! "GetModuleHandleA",
+    GET_PROC_ADDRESS = "api-ms-win-core-libraryloader-l1-2-0.dll" ! "GetProcAddress",
 }
 
 /// A game address with the bytes that must be there.

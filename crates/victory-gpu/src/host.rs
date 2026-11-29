@@ -1461,20 +1461,9 @@ float plane(float4 p : SV_Position) : SV_Depth {
 }
 "#;
 
-/// Views of twins the pass reads, in a heap of ours used as a ring.
-/// shortcut: a view must last until its list has run; with one or two
-/// passes a frame the ring is far from coming round.
-const PLANE_VIEWS: u32 = 256;
-
-/// What the pass draws with: the heap of its views of twins, and per kind
-/// of twin (16-bit steps or floats) and depth format the root signature
-/// and pipeline, made when first needed (`None`: the host refused).
+/// Per kind of twin and depth format, the root signature and pipeline
+/// made when first needed (`None` if the host refused).
 struct PlanePass {
-    views: ID3D12DescriptorHeap,
-    cpu: usize,
-    gpu: u64,
-    step: u32,
-    next: AtomicU32,
     made: Mutex<Vec<(bool, i32, Option<PlanePipeline>)>>,
 }
 
@@ -1487,33 +1476,47 @@ unsafe impl Send for PlanePass {}
 // SAFETY: as above.
 unsafe impl Sync for PlanePass {}
 
-fn plane_pass() -> Option<&'static PlanePass> {
-    static PASS: OnceLock<Option<PlanePass>> = OnceLock::new();
-    PASS.get_or_init(|| {
-        let host = host()?;
-        let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-        // SAFETY: plain heap creation and queries.
-        unsafe {
-            let views: ID3D12DescriptorHeap = host
-                .device
-                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-                    Type: kind,
-                    NumDescriptors: PLANE_VIEWS,
-                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-                    NodeMask: 0,
-                })
-                .ok()?;
-            Some(PlanePass {
-                cpu: views.GetCPUDescriptorHandleForHeapStart().ptr,
-                gpu: views.GetGPUDescriptorHandleForHeapStart().ptr,
-                step: host.device.GetDescriptorHandleIncrementSize(kind),
-                views,
-                next: AtomicU32::new(0),
-                made: Mutex::default(),
-            })
+/// A shader-visible heap owned by this twin. Each draw may still read its
+/// descriptor when another list records a pass, so populate each (slice,
+/// mip) exactly once. Lists retain the twin through their last execution.
+fn plane_views(
+    device: &ID3D12Device,
+    plane: &ID3D12Resource,
+    desc: &D3D12_RESOURCE_DESC,
+    step: u32,
+) -> windows::core::Result<ID3D12DescriptorHeap> {
+    let mips = u32::from(desc.MipLevels);
+    let count = u32::from(desc.DepthOrArraySize) * mips;
+    // SAFETY: the live plane supplies the mip and array bounds. Each write
+    // goes to its own slot before the heap is published.
+    unsafe {
+        let heap: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            NumDescriptors: count,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            NodeMask: 0,
+        })?;
+        let mut cpu = heap.GetCPUDescriptorHandleForHeapStart();
+        for slot in 0..count {
+            let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: if desc.Format == DXGI_FORMAT_R16_TYPELESS { DXGI_FORMAT_R16_UINT } else { DXGI_FORMAT_R32_FLOAT },
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
+                        MostDetailedMip: slot % mips,
+                        MipLevels: 1,
+                        FirstArraySlice: slot / mips,
+                        ArraySize: 1,
+                        ..Default::default()
+                    },
+                },
+            };
+            device.CreateShaderResourceView(plane, Some(&view), cpu);
+            cpu.ptr += step as usize;
         }
-    })
-    .as_ref()
+        Ok(heap)
+    }
 }
 
 /// Compiles function `entry` of `source` for `target` with the system's
@@ -1644,10 +1647,10 @@ fn record_plane_pass(
     list: &ID3D12GraphicsCommandList,
     depth: &ID3D12Resource,
     plane: &ID3D12Resource,
+    views: &Mutex<Option<ID3D12DescriptorHeap>>,
 ) {
-    let (Some(host), Some(pass)) = (host(), plane_pass()) else {
-        return;
-    };
+    static PASS: PlanePass = PlanePass { made: Mutex::new(Vec::new()) };
+    let Some(host) = host() else { return };
     // SAFETY: live resources.
     let (of, twin) = unsafe { (depth.GetDesc(), plane.GetDesc()) };
     // An R16 typeless twin (53) holds steps, read as R16_UINT (57); an R32
@@ -1659,26 +1662,32 @@ fn record_plane_pass(
         19 => 20,
         typed => typed,
     });
-    let Some((root, pipeline)) = pass.pipeline(steps, format) else {
+    let Some((root, pipeline)) = PASS.pipeline(steps, format) else {
         return;
+    };
+    // SAFETY: a plain query on the device that owns the plane and heap.
+    let step = unsafe { host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+    let heap = {
+        let mut views = views.lock().unwrap_or_else(|e| e.into_inner());
+        match views.as_ref() {
+            Some(heap) => heap.clone(),
+            None => match plane_views(&host.device, plane, &twin, step) {
+                Ok(heap) => views.insert(heap).clone(),
+                Err(e) => {
+                    tracing::warn!(error = %e, "no descriptor heap for a depth-plane twin");
+                    return;
+                }
+            },
+        }
+    };
+    // SAFETY: the list holds this twin and its immutable heap until reset.
+    let base = unsafe {
+        list.SetDescriptorHeaps(&[Some(heap.clone())]);
+        heap.GetGPUDescriptorHandleForHeapStart()
     };
     for slice in 0..u32::from(of.DepthOrArraySize) {
         for mip in 0..u32::from(of.MipLevels) {
-            let slot = pass.next.fetch_add(1, Ordering::Relaxed) % PLANE_VIEWS;
-            let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                Format: DXGI_FORMAT(if steps { 57 } else { 41 }),
-                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
-                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                    Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
-                        MostDetailedMip: mip,
-                        MipLevels: 1,
-                        FirstArraySlice: slice,
-                        ArraySize: 1,
-                        ..Default::default()
-                    },
-                },
-            };
+            let slot = slice * u32::from(of.MipLevels) + mip;
             let target = D3D12_DEPTH_STENCIL_VIEW_DESC {
                 Format: format,
                 ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2DARRAY,
@@ -1693,18 +1702,9 @@ fn record_plane_pass(
             };
             let target = host.dsv(depth, Some(&target));
             let (width, height) = ((of.Width >> mip).max(1) as u32, (of.Height >> mip).max(1));
-            let cpu = D3D12_CPU_DESCRIPTOR_HANDLE {
-                ptr: pass.cpu + (slot * pass.step) as usize,
-            };
-            let gpu = D3D12_GPU_DESCRIPTOR_HANDLE {
-                ptr: pass.gpu + u64::from(slot * pass.step),
-            };
-            // SAFETY: an open list; a slot of our heap; live resources and
-            // objects (the pass's own live as long as the process).
+            let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: base.ptr + u64::from(slot) * u64::from(step) };
+            // SAFETY: an open list, immutable SRV and live resources.
             unsafe {
-                host.device
-                    .CreateShaderResourceView(plane, Some(&view), cpu);
-                list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
                 list.SetGraphicsRootSignature(&root);
                 list.SetPipelineState(&pipeline);
                 list.SetGraphicsRootDescriptorTable(0, gpu);
@@ -4175,6 +4175,8 @@ mod panel;
 mod place;
 pub(crate) mod rec;
 mod send;
+mod maximize;
+mod splash;
 mod upq;
 pub(crate) use send::{goes_as_words, words_under};
 #[cfg(feature = "diagnostics")]
@@ -7117,7 +7119,7 @@ impl HostList {
         let Some(plane) = &twin.plane else { return };
         self.settle(depth, DEPTH_WRITE);
         self.settle(plane, PIXEL_SHADER_RESOURCE);
-        record_plane_pass(&self.list, &depth.texture, &plane.texture);
+        record_plane_pass(&self.list, &depth.texture, &plane.texture, &twin.plane_views);
         self.settle(plane, UNORDERED_ACCESS);
     }
 
@@ -8232,8 +8234,17 @@ impl std::hash::Hasher for AddressHash {
         self.0
     }
     fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.write_usize(usize::from(b));
+        // Eight bytes a round (a [u32; 3] key was 12 rounds: ~133,000 such
+        // lookups a frame in `make_listed`, 2026-11-28).
+        let mut chunks = bytes.chunks_exact(8);
+        for c in &mut chunks {
+            self.write_usize(u64::from_le_bytes(c.try_into().unwrap_or([0; 8])) as usize);
+        }
+        let rest = chunks.remainder();
+        if !rest.is_empty() {
+            let mut last = [0u8; 8];
+            last[..rest.len()].copy_from_slice(rest);
+            self.write_usize(u64::from_le_bytes(last) as usize ^ (rest.len() << 56));
         }
     }
     fn write_usize(&mut self, n: usize) {
@@ -9657,6 +9668,8 @@ struct Presenter {
     /// Composes a second presented plane over the first ([`crate::compose`]).
     composer: Option<crate::compose::Composer>,
     panel: panel::Panel,
+    /// Our picture while the start lasts ([`crate::start`]).
+    splash: splash::Splash,
 }
 
 /// The frame rate, shown in the window's caption every second and logged
@@ -9801,6 +9814,12 @@ impl Meter {
                 std::array::from_fn::<f64, 8, _>(|i| crate::draw::TABLE_NS[i].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
             tracing::info!(
                 "new descriptor tables, ms a frame (all threads, sampled 1 in 8): {n_whole:.1} whole = slots taken {n_slots:.1}, title slots marked {n_marked:.1}, records read {n_records:.1}, listed views copied {n_listed:.1}, views looked up and made {n_views:.1}, readable {n_readable:.1}, texture slots' bookkeeping {n_texture:.1}"
+            );
+            let [l_map, l_copy, l_keep, l_calls] = std::array::from_fn::<f64, 4, _>(|i| {
+                crate::descriptor::host::LISTED_NS[i].swap(0, Ordering::Relaxed) as f64 / frames / if i == 3 { 1.0 } else { 1e6 }
+            });
+            tracing::info!(
+                "listed views copied, ms a frame (all threads, sampled 1 in 16): map {l_map:.1}, descriptor copies {l_copy:.1}, keeping the slot's resource {l_keep:.1}; {l_calls:.0} calls"
             );
             let wc_left = crate::shadow::WC_LEFT.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
             tracing::info!("write-combined title memory (VICTORY_WC_NO_BACK): {wc_left:.1} MB a frame of shader writes left on the card, not copied back");
@@ -10342,6 +10361,8 @@ impl Host {
                 None
             };
             p.panel.draw(self, copy, &back, (width, height), format);
+            // Over the panel too: the start's picture is the whole picture.
+            p.splash.draw(self, copy, &back, (width, height), format, (!composed).then_some((texture, desc.Format)));
             #[cfg(not(feature = "diagnostics"))]
             let _ = frame;
             if composed {
@@ -10392,6 +10413,7 @@ impl Host {
             showing.next("the frame meter");
             if status == windows::Win32::Foundation::S_OK {
                 p.panel.frame(p.meter.line_due());
+                maximize::presented(p.hwnd);
             }
             let presented = p.meter.record_present(p.hwnd, status);
             showing.end();
@@ -10448,6 +10470,7 @@ impl Host {
                 meter: Meter::new(),
                 composer: None,
                 panel: panel::Panel::new(),
+                splash: splash::Splash::new(),
             })
         }
     }

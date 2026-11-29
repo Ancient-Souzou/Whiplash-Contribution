@@ -184,7 +184,7 @@ fn init(register: fn(&mut Mod), name: &str, version: &str) -> Phase {
     };
     log::init(settings.log_file.then_some(&log_path));
     crate::log!(
-        "VIper {} running {name} {version} (mod {} of {count}); game timestamp {:#010x}",
+        "GTA VI Trainer (VIper {}) running {name} {version} (mod {} of {count}); game timestamp {:#010x}",
         env!("CARGO_PKG_VERSION"),
         index + 1,
         link::game_timestamp()
@@ -311,7 +311,7 @@ impl Runtime {
         if mr.failed {
             // The menu can't be drawn: don't let an invisible menu take the keyboard.
             crate::log!("menu: not opened, it can't be shown (see the earlier `menu:` line)");
-            let _ = game.notify("VIper: the menu can't be shown in this game build");
+            let _ = game.notify("GTA VI Trainer: the menu can't be shown in this game build");
             return;
         }
         match mr.handler.open(&game) {

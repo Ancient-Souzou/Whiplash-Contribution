@@ -16,7 +16,7 @@ Run `./Build-Local.ps1` from PowerShell in an x64 MSVC developer environment.
 This helper builds the local freestanding trainer DLL first, then the patcher
 with that DLL/configuration embedded. It never downloads a trainer distribution,
 publishes a release, or patches a game automatically. Cargo may obtain locked
-Rust dependencies when building. The helper compiled the trainer DLL and patcher during the 2026-11-28 refresh;
+Rust dependencies when building. The helper compiled the trainer DLL and patcher during the 2026-11-29 refresh;
 no trainer installation or gameplay retest was performed. Preserve the original `LICENSE` (LGPL) and
 `crates/viper/menu/DejaVu-LICENSE`; the parent runtime has its separate license.
 
@@ -24,5 +24,6 @@ Perfect aim and camera-kick work remains experimental. Do not present it as a
 fully verified feature. Review game-build compatibility before using the patcher
 on your own independent copy. The original local game or save is not packaged.
 
-Refresh note: the camera-block recoil scan is disabled after local experiments
-did not establish a benefit. Perfect aim is still experimental.
+The November 29 source includes menu/controller, runtime SDK, aim/recoil camera
+and experimental memory-watch changes. Compilation does not establish that
+perfect aim or camera behavior is correct; gameplay testing remains necessary.

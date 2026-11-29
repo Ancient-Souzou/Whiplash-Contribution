@@ -2,23 +2,23 @@
 
 ```
  user's files (outside repo)             VIctory
- ───────────────────────────             ─────────────────────────────────────────
- game assets ──────────────────────────► victory-pipeline + victory-game
+ â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€             â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+ game assets â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â–º victory-pipeline + victory-game
                                          (victory-formats, victory-shader)
-                                                    │
-                                                    ▼
+                                                    â”‚
+                                                    â–¼
                                          cache_dir: converted data
-                                                    │
- game executable ─► victory-loader ────► title code (native x86-64)
-                    prepare, map, bind      │ imports
-                                            ▼
-                                         victory-hle ── host Windows (shared APIs)
-                                            │ D3D12.X
-                                            ▼
-                                         victory-gpu ─► host D3D12
-                                            │ shaders at pipeline creation
-                                            ▼
-                                         victory-shader ◄─► cache_dir
+                                                    â”‚
+ game executable â”€â–º victory-loader â”€â”€â”€â”€â–º title code (native x86-64)
+                    prepare, map, bind      â”‚ imports
+                                            â–¼
+                                         victory-hle â”€â”€ host Windows (shared APIs)
+                                            â”‚ D3D12.X
+                                            â–¼
+                                         victory-gpu â”€â–º host D3D12
+                                            â”‚ shaders at pipeline creation
+                                            â–¼
+                                         victory-shader â—„â”€â–º cache_dir
 ```
 
 Shaders are translated when the title creates a pipeline, from the bytes it
@@ -33,8 +33,8 @@ Converting them ahead of time from files is only a warm-up.
 | `victory-pe` | read-only PE32+ and import-library analysis |
 | `victory-loader` | prepare, map, bind and start the title image |
 | `victory-hle` | console API implementations, host pass-through policy |
-| `victory-gpu` | D3D12.X objects, command lists and GPU memory → host D3D12 |
-| `victory-shader` | Xbox shader containers → host shaders |
+| `victory-gpu` | D3D12.X objects, command lists and GPU memory â†’ host D3D12 |
+| `victory-shader` | Xbox shader containers â†’ host shaders |
 | `victory-formats` | the GPU's texture layouts (sizes, tiling, detiling), BCPack, audio codecs |
 | `victory-pipeline` | converter trait, content-addressed cache |
 | `victory-game` | the title-specific formats, build identities, hooks |

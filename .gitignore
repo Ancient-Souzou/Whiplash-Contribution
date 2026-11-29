@@ -89,3 +89,10 @@ Thumbs.db
 *.rgp
 *.wpix
 *.log
+
+# Reviewed dashboard glyph atlases; all other .bin outputs stay ignored.
+!/crates/victory-gpu/src/host/panel-font/17.bin
+!/crates/victory-gpu/src/host/panel-font/20.bin
+!/crates/victory-gpu/src/host/panel-font/22.bin
+!/crates/victory-gpu/src/host/panel-font/30.bin
+!/crates/victory-gpu/src/host/panel-font/46.bin

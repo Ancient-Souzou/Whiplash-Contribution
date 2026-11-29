@@ -2886,6 +2886,9 @@ impl HostHeap {
         if self.sampler {
             return None;
         }
+        // One call in 16 timed by part (`LISTED_NS`, the host's line).
+        let sample = LISTED_SAMPLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 16 == 0;
+        let t0 = sample.then(std::time::Instant::now);
         LIST_VIEWS.with(|views| {
             let mut views = views.borrow_mut();
             if views.is_none() {
@@ -2894,41 +2897,80 @@ impl HostHeap {
             let views = views.as_mut()?;
             if views.recording != recording {
                 views.recording = recording;
-                views.made.clear();
+                // `VICTORY_LIST_VIEWS_FRAME`: the views made are kept for the
+                // frame (a thread records some 26 lists a frame, each made
+                // the same views again: ~45 ms of the list threads' time a
+                // frame, run 13:31); a frame later they are made anew (a host
+                // copy replaced under the same record is seen then).
+                let frame = crate::frame::current();
+                if !list_views_frame() || views.frame != frame {
+                    views.made.clear();
+                    views.frame = frame;
+                }
             }
             let twins = self.twins.get(index as usize).is_some();
-            if !views.made.contains_key(&words) {
-                let view = super::view_at(words[1], words[2])?;
-                let at = 2 * views.made.len() as u32;
-                // (A constant buffer's bytes are copied for each draw.)
-                if at >= ListViews::SLOTS || matches!(view, View::Constant(..)) {
-                    return None;
+            // (The slots by number, without borrowing `views` beside `made`.)
+            let (start, step) = (views.start, views.step);
+            let slot = |i: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + i as usize * step };
+            let count = views.made.len() as u32;
+            // One lookup: a view made before (this list, or this frame with
+            // `VICTORY_LIST_VIEWS_FRAME`), else made now. Borrowed, not
+            // cloned: no AddRef/Release of the resource per call (#801 of
+            // VIctory-NVIDIA, `keep_ref`).
+            let made: &mut ListView = match views.made.entry(words) {
+                std::collections::hash_map::Entry::Occupied(o) => {
+                    let made = o.into_mut();
+                    if made.rec != recording {
+                        // Kept from another list of the frame: nothing known for this one.
+                        made.rec = recording;
+                        made.listed.ready = (0, 0, false);
+                        made.listed.tabled = None;
+                    }
+                    made
                 }
-                let twin = twinned(&view);
-                // (Slots of this thread's own heap the card does not see: a
-                // raw view there may be moved, as in the staged ones.)
-                LISTED_SLOTS.with(|s| s.set([views.slot(at).ptr, views.slot(at + 1).ptr]));
-                let kept = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)));
-                LISTED_SLOTS.with(|s| s.set([0, 0]));
-                let kept = kept?;
-                let listed = Listed {
-                    kind: crate::draw::view_kind(&view),
-                    texture: is_texture_view(&view),
-                    ready: (0, 0, false),
-                    tabled: None,
-                };
-                views.made.insert(words, ListView { view, at, twin, kept, listed });
-            }
-            let made = &views.made[&words];
-            self.copy_from(index, views.slot(made.at));
-            if made.twin && twins {
-                self.copy_from(self.raw + index, views.slot(made.at + 1));
+                std::collections::hash_map::Entry::Vacant(v) => {
+                    let view = super::view_at(words[1], words[2])?;
+                    let at = 2 * count;
+                    // (A constant buffer's bytes are copied for each draw.)
+                    if at >= ListViews::SLOTS || matches!(view, View::Constant(..)) {
+                        return None;
+                    }
+                    let twin = twinned(&view);
+                    // (Slots of this thread's own heap the card does not see: a
+                    // raw view there may be moved, as in the staged ones.)
+                    LISTED_SLOTS.with(|s| s.set([slot(at).ptr, slot(at + 1).ptr]));
+                    let kept = make_twinned(&view, slot(at), Some(slot(at + 1)));
+                    LISTED_SLOTS.with(|s| s.set([0, 0]));
+                    let kept = kept?;
+                    let listed = Listed {
+                        kind: crate::draw::view_kind(&view),
+                        texture: is_texture_view(&view),
+                        ready: (0, 0, false),
+                        tabled: None,
+                    };
+                    v.insert(ListView { view, at, twin, kept, listed, rec: recording })
+                }
+            };
+            let (at, twin, listed) = (made.at, made.twin, made.listed);
+            let t1 = sample.then(std::time::Instant::now);
+            self.copy_from(index, slot(at));
+            if twin && twins {
+                self.copy_from(self.raw + index, slot(at + 1));
                 self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
             } else {
                 self.clear_twin(index);
             }
-            self.keep(index, made.kept.clone());
-            Some(made.listed)
+            let t2 = sample.then(std::time::Instant::now);
+            self.keep_ref(index, made.kept.as_ref());
+            if let (Some(t0), Some(t1), Some(t2)) = (t0, t1, t2) {
+                use std::sync::atomic::Ordering::Relaxed;
+                let t3 = std::time::Instant::now();
+                LISTED_NS[0].fetch_add((t1 - t0).as_nanos() as u64 * 16, Relaxed);
+                LISTED_NS[1].fetch_add((t2 - t1).as_nanos() as u64 * 16, Relaxed);
+                LISTED_NS[2].fetch_add((t3 - t2).as_nanos() as u64 * 16, Relaxed);
+                LISTED_NS[3].fetch_add(16, Relaxed);
+            }
+            Some(listed)
         })
     }
 
@@ -3004,6 +3046,27 @@ impl HostHeap {
         }
     }
 
+    /// As [`HostHeap::keep`], borrowing `resource`: a slot that already holds
+    /// it returns without an AddRef/Release (VIctory-NVIDIA #801).
+    fn keep_ref(&self, index: u32, resource: Option<&ID3D12Resource>) {
+        let Some(slot) = self.kept.get(index as usize) else {
+            return;
+        };
+        let old = {
+            use windows::core::Interface;
+            let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.as_ref().map(Interface::as_raw) == resource.map(Interface::as_raw) {
+                return;
+            }
+            std::mem::replace(&mut *slot, resource.cloned())
+        };
+        // A running submission may still read the old resource through
+        // this slot.
+        if let Some(old) = old {
+            crate::host::retire_resource(old);
+        }
+    }
+
     /// What slot `index` views.
     fn kept_in(&self, index: u32) -> Option<ID3D12Resource> {
         self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner()).clone()
@@ -3037,7 +3100,7 @@ impl HostHeap {
         self.put(index);
         // (Bound by its handle, not read by index.)
         self.clear_twin(index);
-        self.keep(index, Some(buffer.clone()));
+        self.keep_ref(index, Some(buffer));
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view that reads
@@ -3080,7 +3143,7 @@ impl HostHeap {
         };
         self.put(index);
         self.clear_twin(index);
-        self.keep(index, Some(buffer.clone()));
+        self.keep_ref(index, Some(buffer));
     }
 
     /// Makes slot `index` (a dynamic one) a raw unordered access view of
@@ -3168,7 +3231,7 @@ impl HostHeap {
         self.twin_made(index, twin.is_some());
         // After the descriptor: what it showed is let go when nothing shows
         // it any more.
-        self.keep(index, holds.then(|| buffer.clone()));
+        self.keep_ref(index, holds.then_some(buffer));
     }
 
     /// Renderer port 5 (`crate::port_cbv`): makes slot `index` (a dynamic
@@ -3216,7 +3279,7 @@ impl HostHeap {
             host.device.CreateShaderResourceView(buffer, Some(&raw), twin);
         }
         self.twin_made(index, true);
-        self.keep(index, Some(buffer.clone()));
+        self.keep_ref(index, Some(buffer));
         true
     }
 
@@ -6293,6 +6356,9 @@ struct ListView {
     twin: bool,
     kept: Kept,
     listed: Listed,
+    /// The recording [`ListView::listed`] is of (`VICTORY_LIST_VIEWS_FRAME`:
+    /// views outlive a recording, what is known of them for a list does not).
+    rec: u64,
 }
 
 /// The descriptors a thread made for one recording of a list, by the record
@@ -6307,6 +6373,10 @@ struct ListView {
 /// copies its descriptor.
 struct ListViews {
     recording: u64,
+    /// The frame the views were made in (`VICTORY_LIST_VIEWS_FRAME`).
+    frame: u64,
+    /// Held: the slots below are in it.
+    #[allow(dead_code)]
     heap: ID3D12DescriptorHeap,
     step: usize,
     start: usize,
@@ -6314,7 +6384,7 @@ struct ListViews {
 }
 
 impl ListViews {
-    const SLOTS: u32 = 8192;
+    const SLOTS: u32 = 32768;
 
     fn new() -> Option<ListViews> {
         let host = host()?;
@@ -6330,13 +6400,8 @@ impl ListViews {
                 .ok()?;
             let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
             let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
-            Some(ListViews { recording: 0, heap, step, start, made: Default::default() })
+            Some(ListViews { recording: 0, frame: 0, heap, step, start, made: Default::default() })
         }
-    }
-
-    fn slot(&self, i: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
-        debug_assert!(i < Self::SLOTS && !windows::core::Interface::as_raw(&self.heap).is_null());
-        D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.start + i as usize * self.step }
     }
 }
 
@@ -6344,12 +6409,19 @@ thread_local! {
     static LIST_VIEWS: std::cell::RefCell<Option<ListViews>> = const { std::cell::RefCell::new(None) };
 }
 
+/// Sampled time (ns, scaled to all calls) in [`HostHeap::make_listed`]: the
+/// thread's map (and a view made the first time), the descriptor copies
+/// (raw twin included), keeping the slot's resource (`keep`, retiring the
+/// old one); and the calls counted.
+pub(crate) static LISTED_NS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+static LISTED_SAMPLE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// The view the record `words` names, as this thread made it for `recording`.
 pub(crate) fn listed_view(recording: u64, words: [u32; 3]) -> Option<View> {
     LIST_VIEWS.with(|views| {
         let views = views.borrow();
         let views = views.as_ref().filter(|v| v.recording == recording)?;
-        views.made.get(&words).map(|m| m.view.clone())
+        views.made.get(&words).filter(|m| m.rec == recording).map(|m| m.view.clone())
     })
 }
 
@@ -6358,10 +6430,22 @@ pub(crate) fn note_listed(recording: u64, words: [u32; 3], listed: Listed) {
     LIST_VIEWS.with(|views| {
         if let Some(views) = views.borrow_mut().as_mut().filter(|v| v.recording == recording)
             && let Some(made) = views.made.get_mut(&words)
+            && made.rec == recording
         {
             made.listed = listed;
         }
     });
+}
+
+/// `VICTORY_LIST_VIEWS_FRAME=1` (off; A/B-able): a thread's views made for
+/// tables ([`ListViews`]) are kept for the frame, not only for one list.
+fn list_views_frame() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_LIST_VIEWS_FRAME") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LIST_VIEWS_FRAME").is_some_and(|v| v == "1"))
 }
 
 /// Whether a list makes a view its tables hold once (`VICTORY_LIST_VIEWS=0`:

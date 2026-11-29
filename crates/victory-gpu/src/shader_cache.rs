@@ -213,11 +213,39 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
+    host_shader_as(container, false)
+}
+
+/// The translation of a pixel shader container for draws under the
+/// console's sample mask (`victory_shader::emit::with_pixel_mask`;
+/// `VICTORY_SAMPLE_MASK=1`), cached apart from its plain one: the plain
+/// translations keep their key whether the switch is on or not.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn host_shader_masked(container: &[u8]) -> Result<HostShader, String> {
+    host_shader_as(container, true)
+}
+
+fn host_shader_as(container: &[u8], masked: bool) -> Result<HostShader, String> {
+    let translate = |c: &[u8]| {
+        let run = || victory_shader::emit::translate(c);
+        if masked { victory_shader::emit::with_pixel_mask(run) } else { run() }.map_err(|e| e.to_string())
+    };
     match CACHE.get() {
-        Some(cache) => cached(cache, &build(), container, translate, refresh_in_runs()),
+        Some(cache) => cached(cache, &masked_build(&build(), masked), container, translate, refresh_in_runs()),
         None => translate(container),
     }
+}
+
+/// The cache key part of a translation: the build's ([`build`]), or for a
+/// masked one ([`host_shader_masked`]) one of its own made from it.
+fn masked_build(build: &[u8; 32], masked: bool) -> [u8; 32] {
+    if !masked {
+        return *build;
+    }
+    let mut key = blake3::Hasher::new();
+    key.update(build);
+    key.update(b"pixel-mask");
+    *key.finalize().as_bytes()
 }
 
 /// The cache entry's converter: the build and the container in, the
@@ -527,6 +555,33 @@ mod tests {
                 shift: 5,
             }],
         }
+    }
+
+    /// A masked translation (`VICTORY_SAMPLE_MASK=1`) is cached under a key
+    /// of its own; the plain one keeps the build's, so turning the switch
+    /// on or off translates no plain shader again.
+    #[test]
+    fn a_masked_translation_has_its_own_key_and_the_plain_one_keeps_its() {
+        let build = [7u8; 32];
+        assert_eq!(masked_build(&build, false), build);
+        let masked = masked_build(&build, true);
+        assert_ne!(masked, build);
+        assert_eq!(masked, masked_build(&build, true));
+        assert_ne!(masked, masked_build(&[8u8; 32], true));
+        // Both live side by side in one cache.
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path()).unwrap();
+        let container = b"a pixel container".as_slice();
+        let twin = || {
+            let mut s = shader();
+            s.dxil = b"the masked translation".to_vec();
+            s
+        };
+        assert_eq!(cached(&cache, &build, container, |_: &[u8]| Ok(shader()), false), Ok(shader()));
+        assert_eq!(cached(&cache, &masked, container, |_: &[u8]| Ok(twin()), false), Ok(twin()));
+        let never = |_: &[u8]| Err("translated again".to_owned());
+        assert_eq!(cached(&cache, &build, container, never, false), Ok(shader()));
+        assert_eq!(cached(&cache, &masked, container, never, false), Ok(twin()));
     }
 
     #[test]

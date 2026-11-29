@@ -83,6 +83,8 @@
 mod bitcode;
 mod container;
 #[cfg(all(test, windows))]
+mod crosslane_tests;
+#[cfg(all(test, windows))]
 mod cube_lod_tests;
 #[cfg(all(test, windows))]
 mod diff_tests;
@@ -118,13 +120,13 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use sampler::StaticSampler;
-pub use lower::{host_settings, set_host_max_wave, set_host_rdna, set_thread_max_wave};
+pub use lower::{host_settings, set_host_max_wave, set_host_rdna, set_thread_max_wave, with_pixel_mask};
 pub use rect::rect_list_gs;
 pub use shader::{
     MESH_PROBE_DWORDS, MESH_PROBE_GROUPS, MESH_PROBE_HEAD, MESH_PROBE_MARK, MESH_PROBE_REGION, MESH_PROBE_SITE,
     MESH_PROBE_SITES, SLOT_MESH_PROBE, USER_MESH_PROBE,
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
-    SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+    SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_PIXEL_MASK,
     constants_raw, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 
@@ -1957,6 +1959,151 @@ mod tests {
         }
     }
 
+    /// A pixel program translated for the console's sample mask
+    /// ([`with_pixel_mask`]) draws only the pixels of each 2x2 quad whose
+    /// bit the host's dword sets, under a mesh program as the title draws
+    /// its fading levels of detail: with `SV_Position` in its signature and
+    /// without (the translation then adds one). Complementary masks cover
+    /// every pixel once. (VIctory-NVIDIA `0938dd9`.)
+    #[test]
+    #[cfg(windows)]
+    fn a_pixel_mask_draws_only_its_pixels_of_each_quad() {
+        use super::host::{Draw, Host, Root};
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_SHADER_VISIBILITY_MESH, D3D12_SHADER_VISIBILITY_PIXEL,
+        };
+        let _one = super::valu_tests::ONE_AT_A_TIME
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let out = SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 15,
+            half: false,
+        };
+        let position = SigElement {
+            name: "SV_Position".into(),
+            index: 0,
+            kind: 3,
+            comp: 9,
+            interp: 4,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 3,
+            half: false,
+        };
+        // White: v0..v3 = 1.0, exported to mrt0.
+        let words = [
+            0x7E00_02F2u32, // v_mov_b32 v0, 1.0
+            0x7E02_02F2,    // v_mov_b32 v1, 1.0
+            0x7E04_02F2,    // v_mov_b32 v2, 1.0
+            0x7E06_02F2,    // v_mov_b32 v3, 1.0
+            0xF800_180F,
+            0x0302_0100, // exp mrt0 v0, v1, v2, v3 done vm
+            0xBF81_0000,
+        ];
+        let translate = |inputs: &[SigElement], input_addr: u32, masked: bool| {
+            let native = emit_native(&words, input_addr);
+            let isg1 = container::signature(inputs, true);
+            let osg1 = container::signature(std::slice::from_ref(&out), false);
+            let bytes = crate::dxbc::build(&[(FourCC::ISG1, &isg1), (FourCC::OSG1, &osg1)]);
+            let c = Container::parse(&bytes).unwrap();
+            let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+            let st = structure::structure(&p).unwrap();
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+            let io = io::raise(&p, &native).unwrap();
+            let run = || emit(&c, &native, &p, &st, &io, &res);
+            let ps = if masked { with_pixel_mask(run) } else { run() }.unwrap();
+            if let Some(path) = super::validator::Validator::default_path() {
+                let mut v = super::validator::Validator::load(Some(&path)).unwrap();
+                v.validate(&mut ps.dxil.clone()).unwrap();
+            }
+            ps
+        };
+        // Without a device too: only the masked translation asks for the
+        // mask's dword, and it discards.
+        for (inputs, input_addr) in [(vec![position.clone()], 1 << 1 | 1 << 8 | 1 << 9), (vec![], 1 << 1)] {
+            for masked in [false, true] {
+                let ps = translate(&inputs, input_addr, masked);
+                let asks = ps.user_data.iter().any(|u| u.root == RootType::Other(USER_PIXEL_MASK));
+                assert_eq!(asks, masked, "the mask's dword ({} inputs)", inputs.len());
+            }
+        }
+        let ms = triangle_mesh(TRIANGLE).unwrap();
+        let mut ran = false;
+        for (label, warp) in [("hardware", false), ("warp", true)] {
+            let Ok(host) = Host::new(warp) else {
+                continue;
+            };
+            for (signature, inputs, input_addr) in [
+                ("with SV_Position", vec![position.clone()], 1 << 1 | 1 << 8 | 1 << 9),
+                ("without SV_Position", vec![], 1 << 1),
+            ] {
+                let mut lit_by_mask = Vec::new();
+                for (mask, masked) in [(0xf, false), (0b0110, true), (0b1001, true), (0b0001, true), (0b1110, true), (0, true)] {
+                    let ps = translate(&inputs, input_addr, masked);
+                    let word = ps
+                        .user_data
+                        .iter()
+                        .find(|u| u.root == RootType::Other(USER_PIXEL_MASK));
+                    assert_eq!(word.is_some(), masked, "{label} {signature}: the mask's dword");
+                    let mut data = vec![0; ps.user_data_dwords().max(1) as usize];
+                    if let Some(u) = word {
+                        data[u.index as usize] = mask;
+                    }
+                    let Ok(root) = host.root_signature_for(&[
+                        (&ms, D3D12_SHADER_VISIBILITY_MESH),
+                        (&ps, D3D12_SHADER_VISIBILITY_PIXEL),
+                    ]) else {
+                        continue;
+                    };
+                    let pso = match host.mesh_pipeline_with(&root, &ms.dxil, &ps.dxil) {
+                        Ok(pso) => pso,
+                        Err(e) => panic!("{label} {signature} mask {mask:#06b}: pipeline: {e}"),
+                    };
+                    let texels = host
+                        .draw(
+                            &root,
+                            &pso,
+                            &Draw {
+                                roots: vec![(0, Root::Constants(vec![0])), (1, Root::Constants(data))],
+                                textures: &[],
+                                samplers: &[],
+                                vertices: &[],
+                                stride: 0,
+                                size: (16, 16),
+                                mesh_groups: 1,
+                            },
+                        )
+                        .unwrap_or_else(|e| panic!("{label}: draw: {e}"));
+                    let lit: Vec<bool> = texels.iter().map(|t| t[0] != 0.0).collect();
+                    for (n, &on) in lit.iter().enumerate() {
+                        let (x, y) = (n % 16, n / 16);
+                        let want = mask >> ((x & 1) | (y & 1) << 1) & 1 == 1;
+                        assert_eq!(on, want, "{label} {signature} mask {mask:#06b}: pixel ({x}, {y})");
+                    }
+                    lit_by_mask.push((mask, lit));
+                    ran = true;
+                }
+                // Complementary pairs cover every pixel exactly once.
+                for pair in [[0b0110, 0b1001], [0b0001, 0b1110]] {
+                    let [a, b] = pair.map(|m| &lit_by_mask.iter().find(|l| l.0 == m).unwrap().1);
+                    assert!(a.iter().zip(b).all(|(a, b)| a != b), "{label} {signature}: {pair:?}");
+                }
+            }
+        }
+        if !ran {
+            eprintln!("no device with mesh shaders; skipped");
+        }
+    }
+
     /// Triangle (0, 1, 2), each corner's 9-bit index in its 10-bit field.
     const TRIANGLE: u32 = 1 << 10 | 2 << 20;
     /// The edge flags of the three corners (bits 9, 19 and 29).
@@ -2552,6 +2699,176 @@ mod tests {
             // The UAV is written where the program reads it: its twin with the switch.
             let got = out.iter().find(|o| o[..5].iter().any(|&w| w != 0)).map(|o| o[..5].to_vec());
             assert_eq!(got.as_deref(), Some(&want[..]), "switch {raw}: {out:x?}");
+        }
+    }
+
+    /// A program that runs `v_div_fixup_f32` on a quotient, denominator and
+    /// numerator read from a buffer, each lane its own, so the fix-up's
+    /// corners (a NaN quotient beside a zero numerator or an infinite
+    /// denominator) are tested apart from a whole division sequence
+    /// (VIctory-NVIDIA feb90ad).
+    fn div_fixup_corner_fixture() -> super::lower::Lowered {
+        let words: &[u32] = &[
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0x0
+            0xF408_0302,
+            0xFA00_0020, // s_load_dwordx4 s[12:15], s[4:5], 0x20
+            0x340E_0084, // v_lshlrev_b32 v7, 4, v0
+            0xE038_1000,
+            0x8002_0107, // buffer_load_dwordx4 v[1:4], v7, s[8:11], 0 offen (q, den, num, pad)
+            0xD55F_0001,
+            0x040E_0501, // v_div_fixup_f32 v1, v1, v2, v3
+            0x340E_0082, // v_lshlrev_b32 v7, 2, v0
+            0xE070_1000,
+            0x8003_0107, // buffer_store_dword v1, v7, s[12:15], 0 offen
+            0xBF81_0000, // s_endpgm
+        ];
+        let native = super::NativeProgram {
+            stage: super::HwStage::Cs,
+            wave64: false,
+            vgprs: 9,
+            layout: vec![
+                crate::RootParam {
+                    root: crate::RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 4,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                crate::RootParam {
+                    root: crate::RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 1,
+                },
+            ],
+            used: vec![
+                crate::UsedResource {
+                    kind: crate::ResourceType::Srv,
+                    root: crate::RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 4,
+                    dwords: 4,
+                    user_data: 4,
+                    slot: 1,
+                },
+                crate::UsedResource {
+                    kind: crate::ResourceType::Uav,
+                    root: crate::RootType::Table,
+                    table_offset_dwords: 8,
+                    lower_bound: 0,
+                    stride: 4,
+                    dwords: 4,
+                    user_data: 4,
+                    slot: 1,
+                },
+            ],
+            io: crate::native::StageIo::Cs(crate::native::ComputeIo {
+                rsrc2: 5 << 1,
+                threads: [12, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = crate::ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+        let res = crate::resource::track(&p, &native.layout, native.stage, None).unwrap();
+        let io = crate::io::raise(&p, &native).unwrap();
+        let st = crate::structure::structure(&p).unwrap();
+        super::lower::lower(&super::lower::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn div_fixup_corner_program_lowers_without_gpu() {
+        let l = div_fixup_corner_fixture();
+        assert!(!l.dxil.is_empty());
+    }
+
+    /// The fix-up's corners on the card (or WARP), skipped without one as the
+    /// division sequence test is: a zero numerator or an infinite denominator
+    /// gives a signed zero even when the quotient is a NaN (x / inf is 0, not
+    /// inf), a zero denominator or an infinite numerator a signed infinity,
+    /// 0/0 the console's negative quiet NaN, and a signalling NaN operand
+    /// comes back quieted (VIctory-NVIDIA feb90ad).
+    #[cfg(windows)]
+    #[test]
+    fn div_fixup_corner_program_executes_on_gpu() {
+        let l = div_fixup_corner_fixture();
+        let mut dxil = l.dxil;
+        if let Ok(mut v) = super::validator::Validator::load(
+            super::validator::Validator::default_path().as_deref(),
+        ) {
+            v.validate(&mut dxil).unwrap();
+        }
+        let Ok(host) = super::host::Host::new(false) else {
+            return;
+        };
+        let cs = super::HostShader {
+            stage: super::HwStage::Cs,
+            dxil,
+            user_data: l.user_data,
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: l.root_cbvs,
+            root_srvs: l.root_srvs,
+            root_uavs: l.root_uavs,
+            root_indexed_views: Vec::new(),
+        };
+        let (root, pso) = host.compute_pipeline(&cs).unwrap();
+        // (quotient, denominator, numerator, the result the console gives).
+        let cases: [(u32, u32, u32, u32); 12] = [
+            (0x7fc00000, 0x3f800000, 0x00000000, 0x00000000),
+            (0x7fc00000, 0xbf800000, 0x00000000, 0x80000000),
+            (0x7fc00000, 0xbf800000, 0x80000000, 0x00000000),
+            (0x7fc00000, 0x7f800000, 0x3f800000, 0x00000000),
+            (0x7fc00000, 0xff800000, 0x40400000, 0x80000000),
+            (0x7fc00000, 0x00000000, 0x3f800000, 0x7f800000),
+            (0x7fc00000, 0x3f800000, 0x7f800000, 0x7f800000),
+            (0x7fc00000, 0x3f800000, 0x3f800000, 0x7f800000),
+            (0x7fc00000, 0x00000000, 0x00000000, 0xffc00000),
+            (0x7fc00000, 0x7f800000, 0x7f800000, 0xffc00000),
+            (0x40000000, 0x3f800000, 0x7fa00000, 0x7fe00000),
+            (0x40000000, 0xffa00000, 0x3f800000, 0xffe00000),
+        ];
+        let inputs: Vec<u32> = cases.iter().flat_map(|&(q, d, n, _)| [q, d, n, 0]).collect();
+        let out = host
+            .dispatch(
+                &root,
+                &pso,
+                &super::host::Dispatch {
+                    roots: vec![(0, super::host::Root::Constants(vec![0, 0, 0, 0, 0]))],
+                    views: &[
+                        super::host::View::Buffer {
+                            data: &inputs,
+                            stride: super::host::Stride::Raw,
+                        },
+                        super::host::View::RawUav(64),
+                    ],
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )
+            .unwrap();
+        for (i, case) in cases.iter().enumerate() {
+            assert_eq!(
+                out[0][i], case.3,
+                "q={:#010x} den={:#010x} num={:#010x} got {:#010x}",
+                case.0, case.1, case.2, out[0][i]
+            );
         }
     }
 

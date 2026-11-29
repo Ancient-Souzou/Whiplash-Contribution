@@ -1,5 +1,5 @@
 {
-  "scope": "Exact-path extensions to the runtime asset-policy checker for this sharing layout; not title assets. Runtime behavior unchanged.",
+  "scope": "Reviewed exact-path optional assets. Dashboard glyph tables are regenerated from the official DejaVu 2.37 Sans Mono Bold font; font and license are included.",
   "sha256": {
     "trainer/crates/viper/menu/DejaVu-LICENSE": "7a083b136e64d064794c3419751e5c7dd10d2f64c108fe5ba161eae5e5958a93",
     "trainer/crates/viper/menu/DejaVuSans.ttf": "7da195a74c55bef988d0d48f9508bd5d849425c1770dba5d7bfc6ce9ed848954",
@@ -11,6 +11,18 @@
     "trainer/crates/viper/menu/swf2gfx.py": "5d6dca821105b4709cf91c764f037d56a10c24dd49f99577e51eba7cac380cd6",
     "tools/rgp/rdf.py": "90cf61d8c36bec7ccce47802203aac1af34769552d0aac1397e7fbd220617f51",
     "tools/rgp/rgp_pipelines.py": "9b5109e41ed785badccbeee9c9c2e612512e72950546ea940f336dc95446dfc7",
-    "tools/rgp/rgp_queues.py": "3448f96cdad44490c02813ee94a7c290064b67aaf358dea0638b3d98ecbd024a"
+    "tools/rgp/rgp_queues.py": "3448f96cdad44490c02813ee94a7c290064b67aaf358dea0638b3d98ecbd024a",
+    "crates/victory-gpu/src/host/panel-font/17.bin": "b933739091d1d5e229ba593e1bbed4c94c2c89397a0879ec96093b3c08a396fe",
+    "crates/victory-gpu/src/host/panel-font/20.bin": "3b8dada885a5efc73c5c715d29f6b0490acf3e48493daac58a84ec0252193baa",
+    "crates/victory-gpu/src/host/panel-font/22.bin": "383aa2195e99b1e92a0e0add67d9f751444d0e6c4dc9ccdaa1d6494dbc39c0be",
+    "crates/victory-gpu/src/host/panel-font/30.bin": "08c8265b02eec7265a9b8200dbc4f7c04455e621cdba77ba0d33f0ae0a880f9a",
+    "crates/victory-gpu/src/host/panel-font/46.bin": "895268f8cce328319b35675e5cdbde2c08c141d01b06ac384f61090e59f7c7c4",
+    "crates/victory-gpu/src/host/panel-font/DejaVuSansMono-Bold.ttf": "bce60f1b4421acd9ea51ba6623d7024ecbe6817a953e3654df62a5e6bdf8f769",
+    "crates/victory-gpu/src/host/panel-font/LICENSE": "7a083b136e64d064794c3419751e5c7dd10d2f64c108fe5ba161eae5e5958a93"
+  },
+  "dashboard_font_source": {
+    "release": "DejaVu 2.37",
+    "archive_url": "https://github.com/dejavu-fonts/dejavu-fonts/releases/download/version_2_37/dejavu-fonts-ttf-2.37.zip",
+    "archive_sha256": "7576310b219e04159d35ff61dd4a4ec4cdba4f35c00e002a136f00e96a908b0a"
   }
 }

@@ -563,11 +563,13 @@ fn pump(context: Context, voice: &mut Voice) {
 /// Decodes the next frame of the current input into `voice.pcm`; false
 /// when there is nothing left to decode.
 /// Whether an ended XMA voice goes on when the title gives it input again,
-/// and only whole blocks are published (`VICTORY_XMA_REFILL=1`, from
-/// codec-d/cool_fox fabb872a; off by default).
+/// and only whole blocks are published (from codec-d/cool_fox fabb872a; on
+/// by default since 2026-11-29, as in MTrv0/VIctory-AMD-UM: at a low frame
+/// rate a stream fed late stayed silent for good. `VICTORY_XMA_REFILL=0`
+/// turns it off).
 fn xma_refill() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_XMA_REFILL").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_XMA_REFILL").is_none_or(|v| v != "0"))
 }
 
 fn decode(context: Context, voice: &mut Voice) -> bool {
@@ -704,10 +706,22 @@ fn wake_decoder() {
             std::thread::Builder::new()
                 .name("victory XMA decoder".into())
                 .spawn(|| {
+                    // (MTrv0/VIctory-AMD-UM.) Above the submitting and helper
+                    // threads, so a busy process at a low frame rate does
+                    // not starve the decoder.
+                    #[cfg(windows)]
+                    {
+                        use windows_sys::Win32::System::Threading::{
+                            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+                        };
+                        // SAFETY: sets only this thread's priority.
+                        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+                    }
                     loop {
                         xma().pump();
-                        // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
-                        std::thread::park_timeout(std::time::Duration::from_millis(2));
+                        // A 256-byte output block lasts 2.7 ms at 48 kHz mono,
+                        // 1.33 ms at 48 kHz stereo.
+                        std::thread::park_timeout(std::time::Duration::from_millis(1));
                     }
                 })
                 .map_or_else(|_| std::thread::current(), |h| h.thread().clone())

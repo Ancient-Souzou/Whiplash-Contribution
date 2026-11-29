@@ -289,6 +289,107 @@ aim_stub!("viper_aim_accuracy_min_hook", AIM_MIN_CALLS, AIM_MIN_RING, AIM_ACCURA
 aim_stub!("viper_aim_accuracy_max_hook", AIM_MAX_CALLS, AIM_MAX_RING, AIM_ACCURACY_MAX_GET, ["vxorps xmm0, xmm0, xmm0"]);
 const _: () = assert!(AIM_RECOVERY.to_bits() == 0x461c_4000);
 
+/// The player's aim camera control (active camera +0x1250) while perfect aim is on, else 0.
+static AIM_CTL: AtomicUsize = AtomicUsize::new(0);
+static AIM_CAM_CALLS: AtomicUsize = AtomicUsize::new(0);
+static AIM_CAM_HITS: AtomicUsize = AtomicUsize::new(0);
+static AIM_CAM_KICKS: AtomicUsize = AtomicUsize::new(0);
+/// The last non-zero pitch extra [ctl+0x1F0] the stub dropped (f32 bits).
+static AIM_CAM_LAST: AtomicU32 = AtomicU32::new(0);
+/// The last non-zero heading shake [ctl+0x390] the stub dropped (f32 bits), and how many.
+static AIM_CAM_SHAKE: AtomicU32 = AtomicU32::new(0);
+static AIM_CAM_SHAKES: AtomicUsize = AtomicUsize::new(0);
+
+// Perfect aim, the climb (run 2026-11-29 02:47). The patcher sends the aim camera's per-frame
+// turn (viper-layout `AIM_CAM_UPDATE`, 0x1408F36C0, rcx = ctl, rdx = the input heading/pitch)
+// here. The input is (last angle + extra) x scale per axis; the extras ([ctl+0x50] heading,
+// [ctl+0x1F0] pitch) carry the firing kick (the stick comes in later, inside the function). For
+// the player's camera with the toggle on, the input becomes last angle x scale: the aim moves
+// with the stick only. Then the function's first 6 bytes (`push r15; push r14; push rsi;
+// push rdi`) and on at the 7th. rax, xmm4, xmm5 and the flags are free here (volatile, not
+// arguments: the function reads only rcx and rdx before setting them).
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+core::arch::global_asm!(
+    ".globl viper_aim_cam_hook",
+    ".p2align 4",
+    "viper_aim_cam_hook:",
+    "mov rax, qword ptr [rip + {calls}]",
+    "inc rax",
+    "mov qword ptr [rip + {calls}], rax",
+    "cmp qword ptr [rip + {on}], 0",
+    "je 2f",
+    "cmp rcx, qword ptr [rip + {ctl}]",
+    "jne 2f",
+    "mov rax, qword ptr [rip + {hits}]",
+    "inc rax",
+    "mov qword ptr [rip + {hits}], rax",
+    "mov eax, dword ptr [rcx + 0x1f0]",
+    "test eax, 0x7fffffff",
+    "jz 4f",
+    "mov dword ptr [rip + {last}], eax",
+    "mov rax, qword ptr [rip + {kicks}]",
+    "inc rax",
+    "mov qword ptr [rip + {kicks}], rax",
+    "4:",
+    // Run 03:00: the side-to-side is the view offset, not the turn. The caller sets
+    // [ctl+0x1ca0] = ([ctl+0x388] + [ctl+0x390]) x [ctl+0x38c] (heading) and [ctl+0x1ca4] =
+    // ([ctl+0x520] + [ctl+0x528]) x [ctl+0x524] (pitch; [ctl+0x520] x scale is the -0.14 framing).
+    // Drop each extra (+0x390, +0x528) when it is under 0.05 rad (a shake; never the framing).
+    "mov eax, dword ptr [rcx + 0x390]",
+    "and eax, 0x7fffffff",
+    "jz 5f",
+    "cmp eax, 0x3d4ccccd",
+    "jae 5f",
+    "mov eax, dword ptr [rcx + 0x390]",
+    "mov dword ptr [rip + {shake}], eax",
+    "mov rax, qword ptr [rip + {shakes}]",
+    "inc rax",
+    "mov qword ptr [rip + {shakes}], rax",
+    "vmovss xmm4, dword ptr [rcx + 0x388]",
+    "vmulss xmm4, xmm4, dword ptr [rcx + 0x38c]",
+    "vmovss dword ptr [rcx + 0x1ca0], xmm4",
+    "5:",
+    "mov eax, dword ptr [rcx + 0x528]",
+    "and eax, 0x7fffffff",
+    "jz 6f",
+    "cmp eax, 0x3d4ccccd",
+    "jae 6f",
+    "vmovss xmm4, dword ptr [rcx + 0x520]",
+    "vmulss xmm4, xmm4, dword ptr [rcx + 0x524]",
+    "vmovss dword ptr [rcx + 0x1ca4], xmm4",
+    "6:",
+    "vmovss xmm4, dword ptr [rcx + 0x48]",
+    "vmulss xmm4, xmm4, dword ptr [rcx + 0x4c]",
+    "vmovss xmm5, dword ptr [rcx + 0x1e8]",
+    "vmulss xmm5, xmm5, dword ptr [rcx + 0x1ec]",
+    "vmovss dword ptr [rdx], xmm4",
+    "vmovss dword ptr [rdx + 4], xmm5",
+    "vmovss dword ptr [rdx + 8], xmm4",
+    "vmovss dword ptr [rdx + 12], xmm4",
+    "2:",
+    "push r15",
+    "push r14",
+    "push rsi",
+    "push rdi",
+    "mov rax, qword ptr [rip + {link} + {base}]",
+    "add rax, {resume}",
+    "jmp rax",
+    ".pushsection .drectve,\"yni\"",
+    ".ascii \" /EXPORT:viper_aim_cam_hook\"",
+    ".popsection",
+    calls = sym AIM_CAM_CALLS,
+    hits = sym AIM_CAM_HITS,
+    kicks = sym AIM_CAM_KICKS,
+    last = sym AIM_CAM_LAST,
+    shake = sym AIM_CAM_SHAKE,
+    shakes = sym AIM_CAM_SHAKES,
+    on = sym AIM_ON,
+    ctl = sym AIM_CTL,
+    link = sym VIPER_LINK,
+    base = const viper::__private::rt::layout::link_offsets::GAME_BASE,
+    resume = const viper::__private::rt::layout::game::AIM_CAM_UPDATE.rva + viper::__private::rt::layout::game::AIM_CAM_LEN as u32,
+);
+
 /// Points perfect aim at the player's current weapons (`on`), or at nothing; on, also empties
 /// the player's recoil (between updates).
 fn aim_at(g: &Game<'_>, on: bool) {
@@ -301,137 +402,250 @@ fn aim_at(g: &Game<'_>, on: bool) {
     if let (true, Ok(me)) = (on, me) {
         let _ = me.clear_recoil();
     }
-    // The camera-block scan (amplitude 0, shake interval 10 min) did not change the kick (runs
-    // 13:09, 13:19): off, so nothing is written into game memory for no gain.
-    if on && r != 0 && AIM_SHAKE_SCAN {
-        aim_shake_scan(r);
-    } else if !on {
-        aim_shake_unscan();
-    }
 }
 
-/// Camera recoil-shake words the scan changed: (address, original bits, new bits). Home thread only.
-static mut AIM_ZEROED: Vec<(usize, u32, u32)> = Vec::new();
-/// Whether perfect aim runs the camera-block scan.
-const AIM_SHAKE_SCAN: bool = false;
-/// Whether the scan ran since perfect aim was switched on.
-static AIM_SCANNED: AtomicUsize = AtomicUsize::new(0);
-
-/// Puts back every amplitude the scan zeroed.
-fn aim_shake_unscan() {
-    if AIM_SCANNED.swap(0, Ordering::Relaxed) == 0 {
-        return;
-    }
-    // SAFETY: only the home thread (menu events and ticks) touches AIM_ZEROED.
-    let zeroed = unsafe { &mut *core::ptr::addr_of_mut!(AIM_ZEROED) };
-    for &(at, was, _) in zeroed.iter() {
-        unsafe { viper::__private::rt::engine::wr::<u32>(at, was) };
-    }
-    viper::log!("perfect aim: {} recoil shake amplitudes restored", zeroed.len());
-    zeroed.clear();
+/// Perfect-aim diagnostics for the aim climb, part 3: hardware watchpoints. The weapon manager's
+/// +0x15E0 (x, y, z) is the point the player aims at; its height (+0x15E8) rose 78 -> 177 m while
+/// firing with the stick untouched. Debug registers watch writes to +0x15E8 and +0x15E0 on every
+/// game thread (re-armed every 40 ticks for new threads); each writing instruction is tallied
+/// (`viper::__private::rt::watch`). Every 8 ticks the tallies are logged; each new instruction
+/// once with its registers, xmm0-15 (low two floats) and the return addresses on its stack.
+/// Run 20:09 ended the memory-scan search (AimCam: never found the camera reliably).
+#[derive(Default)]
+struct AimWatch {
+    ticks: u32,
+    armed: usize,
+    failed: bool,
+    counts: Vec<(u64, u64)>,
+    sampled: Vec<u64>,
+    lines: u32,
+    /// Run 20:59: the writer of wm+0x15E0 is 0x14048bd98 (`vmovaps [rbx+0x15e0], xmm0` from
+    /// [r13+0x50], aim data +0x40 start / +0x50 end); run 22:07: the end is written at 0x14048bbfc
+    /// from the ray 0x142c2fdd0(ped, &start, &end) computes.
+    /// Its direction is the camera's: 0x142c2fdd0 -> 0x14103bc40 ->
+    /// 0x140bdfe80 takes forward [frame+0x10] and position [frame+0x30] of 0x1453aaf60(1) = the
+    /// camera director (global 0x1499FECE8) +0x180. So: watch the director's forward z (+0x198)
+    /// and that of its active camera ([+0x238], frame at +0x20: forward z at +0x38).
+    cams: Option<(usize, usize)>,
+    /// Run 22:15: the active camera's frame (+0x20 right, +0x30 forward, +0x40 up) is written by
+    /// 0x140fbcc20 from its look direction [cam+0x5980] (normalized; position [cam+0x3c80], up
+    /// hint [cam+0x4310]). So: watch cam+0x5988 (look z), and compare the camera object's words
+    /// with the aim pitch: (camera, pitch at the snapshot in radians, its words).
+    snap: Option<(usize, f32, Vec<u32>)>,
+    snap_lines: u32,
 }
 
-/// The camera recoil shake (parser struct 0x842AE777, 0x24 bytes: +0 hash, +4 DefaultCameraHash,
-/// +8 CameraFov, +0xC RecoilShakeHash, +0x10 first-person shake hash, +0x14
-/// MinTimeBetweenRecoilShakes ms, +0x18 RecoilShakeAmplitude, +0x1C, +0x20) is in none of the
-/// weapon's own objects (runs of 2026-11-28 09:27 and 10:43): it sits in a table the camera code
-/// looks up by name. So, once per switch-on, scan the weapon data region for blocks of exactly that
-/// shape and zero their amplitude (the camera shake only ever plays on the player's camera, so every
-/// weapon's may go). Region: 64 MB either side of the weapon info. Amplitudes must be 0.05..10 (a
-/// looser test matched 2,349 pieces of other data, pointer halves read as tiny floats), and nothing
-/// is written unless 1..=256 blocks match.
-fn aim_shake_scan(weapon: usize) {
-    use viper::__private::rt::engine::{plausible, rd, wr};
-    if AIM_SCANNED.swap(1, Ordering::Relaxed) != 0 {
-        return;
+const CAM_WORDS: usize = 0x1800;
+const WATCH: bool = false;
+
+const CAM_DIRECTOR: u32 = 0x99F_ECE8;
+
+impl AimWatch {
+    /// The watch list: the aim height, then the camera forward z (director, active camera).
+    fn points(&self, wm: usize) -> Vec<(usize, u32)> {
+        match self.cams {
+            Some((dir, 0)) => alloc::vec![(wm + 0x15E8, 4), (dir + 0x198, 4)],
+            // Run 01:01: camera words that rise with the pitch in radians (0.2368 -> 0.49 while
+            // firing; forward z copies are 0.097 -> 0.35): +0x1438, +0x14c8, +0x2c48, +0x2d44,
+            // +0x2de4, +0x2e84.. Watch four of them for their writers.
+            // Run 01:06: those are copies of (heading, pitch) pairs. The camera control at
+            // cam+0x1250 (fn 0x1408f36c0) keeps its base orientation at +0x10/+0x14 (cam+0x1260/
+            // 0x1264) and writes +0x1c30 = base - offsets (0x1408f38c0: heading - [+0x1ca0],
+            // pitch - ([+0x1cac] + [+0x1ca4])). Watch the base pitch and the offsets.
+            // Run 01:15: the offsets are constant; the base pitch is last frame's output
+            // [ctl+0x1c40] (0x1406777cf) plus, in 0x1408f3960, the change of 0x1408f4670 and the
+            // delta pair [ctl+0xa70] (heading, pitch; pitch limited by 0x1408f3e50). Watch the
+            // delta pair and the base pitch.
+            Some((_, cam)) => alloc::vec![(cam + 0x1250 + 0xa70, 4), (cam + 0x1250 + 0xa74, 4), (cam + 0x1264, 4)],
+            None => alloc::vec![(wm + 0x15E8, 4)],
+        }
     }
-    let a = if plausible(weapon) { unsafe { rd::<usize>(weapon + 0x28) } } else { 0 };
-    let info = if plausible(a) { unsafe { rd::<usize>(a + 0x28) } } else { 0 };
-    if !plausible(info) {
-        AIM_SCANNED.store(0, Ordering::Relaxed);
-        return;
+
+    /// The camera director and its active camera (0 if none), or `None`.
+    fn find_cams() -> Option<(usize, usize)> {
+        use viper::__private::rt::engine::{plausible, rd};
+        let ok = |a: usize| plausible(a) && viper::__private::rt::sys::query(a).is_some_and(|r| r.readable() && r.base + r.size >= a + 0x300);
+        let dir = unsafe { rd::<usize>(viper::__private::rt::link::game_addr(CAM_DIRECTOR)) };
+        if !ok(dir) {
+            return None;
+        }
+        let cam = unsafe { rd::<usize>(dir + 0x238) };
+        Some((dir, if ok(cam) { cam } else { 0 }))
     }
-    // 64 MB either side of the weapon info: read without trouble in the 11:21 run.
-    let (lo, hi) = (info.saturating_sub(64 << 20) & !0xFFFF, (info + (64 << 20)) & !0xFFFF);
-    viper::log!("perfect aim: scanning {lo:#x}..{hi:#x} for camera blocks (weapon info {info:#x})");
-    let finite = |x: f32| x.is_finite() && x.abs() < 1000.0;
-    // SAFETY: only the home thread touches AIM_ZEROED.
-    let zeroed = unsafe { &mut *core::ptr::addr_of_mut!(AIM_ZEROED) };
-    let mut found = 0usize;
-    let mut b = lo;
-    while b + 0x24 <= hi {
-        // Cheapest test first: CameraFov at +8 is a float 20..100 (bits 0x41A0_0000..0x42C8_0000).
-        let fov_bits = unsafe { rd::<u32>(b + 8) };
-        if (0x41A0_0000..=0x42C8_0000).contains(&fov_bits) {
-            let w = |o: usize| unsafe { rd::<u32>(b + o) };
-            let f = |o: usize| f32::from_bits(w(o));
-            let amp = f(0x18);
-            if w(4) != 0
-                && w(0xc) != 0
-                && w(0xc) != w(4)
-                && w(0xc) != u32::MAX
-                && (1..=2_000).contains(&w(0x14))
-                && (0.05..=10.0).contains(&amp)
-                && finite(f(0x1c))
-                // Every real block of the 12:46 run ends in -1.0 (bits 0xBF80_0000); the junk did not.
-                && w(0x20) == 0xBF80_0000
-                // Its blocks of another layout (+0xC = -1, +0x14 = 1) are left alone too.
-                && w(0x14) >= 10
-            {
-                found += 1;
-                if found <= 40 {
-                    let words: Vec<String> = (0..9).map(|i| alloc::format!("{:08x}", w(4 * i))).collect();
-                    viper::log!("perfect aim: camera block at {b:#x}: {} (amplitude {amp})", words.join(" "));
+
+    fn off(&mut self) {
+        AIM_CTL.store(0, Ordering::Relaxed);
+        if self.armed != 0 {
+            let n = viper::__private::rt::watch::arm(&[]);
+            viper::log!("perfect aim: watchpoints cleared ({n:?} threads)");
+        }
+        *self = Self::default();
+    }
+
+    fn tick(&mut self, g: &Game<'_>) {
+        use viper::__private::rt::engine::{plausible, position, rd};
+        use viper::__private::rt::watch;
+        if self.failed {
+            return;
+        }
+        let Ok(me) = g.player() else { return };
+        let Ok((ped, wm)) = me.addresses() else { return };
+        if !plausible(ped) || !plausible(wm) {
+            return;
+        }
+        self.ticks += 1;
+        if self.ticks < 12 {
+            return;
+        }
+        if self.ticks % 40 == 12 || self.cams.is_none() {
+            let now = Self::find_cams();
+            if now != self.cams {
+                if let Some((dir, cam)) = now {
+                    let base = unsafe { (*core::ptr::addr_of!(VIPER_LINK)).game_base } as usize;
+                    let vt = |a: usize| if a == 0 { 0 } else { (unsafe { rd::<usize>(a) }).wrapping_sub(base) + 0x1_4000_0000 };
+                    let f: [f32; 12] = unsafe { rd(dir + 0x180) };
+                    viper::log!(
+                        "perfect aim: camera director {dir:#x} (vtable {:#x}), active camera {cam:#x} (vtable {:#x}); director view +0x180: {:.3?}",
+                        vt(dir), vt(cam), f
+                    );
                 }
-                if zeroed.len() < 512 {
-                    // Amplitude 0, and MinTimeBetweenRecoilShakes 10 minutes: at most one (silent)
-                    // shake starts per weapon, whatever the shake reads its strength from.
-                    zeroed.push((b + 0x18, w(0x18), 0));
-                    zeroed.push((b + 0x14, w(0x14), 600_000));
+                self.cams = now;
+                self.armed = 0;
+            }
+            AIM_CTL.store(self.cams.map_or(0, |c| if c.1 == 0 { 0 } else { c.1 + 0x1250 }), Ordering::Relaxed);
+        }
+        // The fix test (2026-11-29): no watchpoints (WATCH false); the log keeps the values.
+        if WATCH && (wm != self.armed || self.ticks % 40 == 0) {
+            match watch::arm(&self.points(wm)) {
+                Some(n) => {
+                    if wm != self.armed {
+                        viper::log!("perfect aim: watchpoints on weapon manager {wm:#x} +0x15E8 (aim height), +0x15E0 (aim x): {n} threads");
+                    }
+                }
+                None => {
+                    viper::log!("perfect aim: watchpoints: kernel32 functions not found");
+                    self.failed = true;
+                    return;
+                }
+            }
+            self.armed = wm;
+        }
+        if self.ticks % 8 != 0 || self.lines >= 500 {
+            return;
+        }
+        let base = unsafe { (*core::ptr::addr_of!(VIPER_LINK)).game_base } as usize;
+        let size = unsafe {
+            let nt = base + rd::<u32>(base + 0x3C) as usize;
+            rd::<u32>(nt + 0x50) as usize
+        };
+        let reb = |a: u64| -> Option<u64> {
+            let a = a as usize;
+            (a >= base && a < base + size).then(|| (a - base) as u64 + 0x1_4000_0000)
+        };
+        let f = |b: u64| f32::from_bits(b as u32);
+        let aim: [f32; 3] = unsafe { rd(wm + 0x15E0) };
+        let p = unsafe { position(ped) };
+        let (dx, dy, dz) = (aim[0] - p.x, aim[1] - p.y, aim[2] - p.z - 0.6);
+        let len = viper::__private::rt::math::Vec3::new(dx, dy, dz).length().max(0.001);
+        // asin (series), to a tenth of a degree over the range aiming uses.
+        let z = dz / len;
+        let pitch = (z + z * z * z / 6.0 + 3.0 * z * z * z * z * z / 40.0) * 57.29578;
+        // The camera object's words that moved like the pitch (radians, either sign) since the snapshot.
+        let rad = pitch / 57.29578;
+        // (Only while aiming: the aim point is zero otherwise.)
+        if let Some((_, cam)) = self.cams.filter(|c| c.1 != 0 && aim != [0.0; 3]) {
+            let ok = viper::__private::rt::sys::query(cam).is_some_and(|r| r.readable() && r.base + r.size >= cam + 4 * CAM_WORDS);
+            match &self.snap {
+                Some((c, _, _)) if *c != cam || !ok => self.snap = None,
+                _ => {}
+            }
+            if ok {
+                match &self.snap {
+                    None => self.snap = Some((cam, rad, (0..CAM_WORDS).map(|i| unsafe { rd::<u32>(cam + 4 * i) }).collect())),
+                    Some((_, r0, words)) if (rad - r0).abs() > 0.09 && self.snap_lines < 4 => {
+                        let dp = rad - r0;
+                        let mut hits: Vec<String> = Vec::new();
+                        for (i, &w0) in words.iter().enumerate() {
+                            let (a, b) = (f32::from_bits(w0), f32::from_bits(unsafe { rd::<u32>(cam + 4 * i) }));
+                            if !a.is_finite() || !b.is_finite() || a.abs() > 50.0 || b.abs() > 50.0 {
+                                continue;
+                            }
+                            let d = b - a;
+                            if (d - dp).abs() < 0.3 * dp.abs() || (d + dp).abs() < 0.3 * dp.abs() {
+                                if hits.len() < 40 {
+                                    hits.push(alloc::format!("+{:#x}:{a:.4}>{b:.4}", 4 * i));
+                                }
+                            }
+                        }
+                        self.snap_lines += 1;
+                        viper::log!(
+                            "perfect aim: camera {cam:#x} words that moved like the pitch ({:.3} rad since the snapshot): {}",
+                            dp,
+                            hits.join(" ")
+                        );
+                    }
+                    _ => {}
                 }
             }
         }
-        b += 4;
-    }
-    // More matches than weapons can have camera blocks means the shape test is matching other data:
-    // then change nothing (zeroing 512 junk matches crashed the game, 2026-11-28 11:21).
-    if (1..=256).contains(&found) {
-        for &(at, _, new) in zeroed.iter() {
-            unsafe { wr::<u32>(at, new) };
+        let slots = watch::slots();
+        let mut parts: Vec<String> = Vec::new();
+        for s in &slots {
+            let before = self.counts.iter().find(|c| c.0 == s.rip).map_or(0, |c| c.1);
+            if s.count != before {
+                let at = reb(s.rip).map_or(alloc::format!("{:#x}(outside)", s.rip), |a| alloc::format!("{a:#x}"));
+                parts.push(alloc::format!("{at} dr{:b} +{} ={:.3}", s.which, s.count - before, f(s.value)));
+            }
+            match self.counts.iter_mut().find(|c| c.0 == s.rip) {
+                Some(c) => c.1 = s.count,
+                None => self.counts.push((s.rip, s.count)),
+            }
+            if s.sampled && !self.sampled.contains(&s.rip) && self.lines < 500 {
+                self.sampled.push(s.rip);
+                const NAMES: [&str; 16] =
+                    ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"];
+                let regs: Vec<String> = (0..16).map(|k| alloc::format!("{}={:#x}", NAMES[k], s.regs[k])).collect();
+                let xmm: Vec<String> =
+                    (0..16).map(|k| alloc::format!("x{k}={:.3},{:.3}", f(s.xmm[k]), f(s.xmm[k] >> 32))).collect();
+                let ret: Vec<String> =
+                    s.stack.iter().enumerate().filter_map(|(k, &w)| reb(w).map(|a| alloc::format!("[rsp+{:#x}]{a:#x}", 8 * k))).collect();
+                self.lines += 1;
+                viper::log!(
+                    "perfect aim: writer {} first hit: {} | {} | stack code addresses: {}",
+                    reb(s.rip).map_or(alloc::format!("{:#x}(outside)", s.rip), |a| alloc::format!("{a:#x}")),
+                    regs.join(" "),
+                    xmm.join(" "),
+                    ret.join(" ")
+                );
+            }
         }
-        viper::log!("perfect aim: scan done, {found} camera blocks, amplitudes zeroed, shake interval 10 min");
-    } else {
-        zeroed.clear();
-        viper::log!("perfect aim: scan done, {found} matches: none changed (too many to be camera blocks, or none)");
-    }
-}
-
-/// Logs the player's right-hand weapon's info sub-blocks, to find the camera block (camera recoil
-/// shake: hash, hash, FOV ~45, shake hash, first-person shake hash, min time ms, amplitude): the
-/// weapon info is `[[weapon+0x28]+0x28]`; these are the pointer slots the game's own code reads
-/// from it (+0x68 = the accuracy block), so only pointers the game itself follows are read.
-fn aim_dump_info(weapon: usize) {
-    use viper::__private::rt::engine::{plausible, rd};
-    if !plausible(weapon) {
-        return;
-    }
-    let a = unsafe { rd::<usize>(weapon + 0x28) };
-    if !plausible(a) {
-        return;
-    }
-    let info = unsafe { rd::<usize>(a + 0x28) };
-    if !plausible(info) {
-        return;
-    }
-    viper::log!("perfect aim: weapon {weapon:#x} info {info:#x}");
-    for slot in [0x10usize, 0x28, 0x38, 0x68, 0xa0, 0xc8, 0xd8, 0xe8, 0x110] {
-        let p = unsafe { rd::<usize>(info + slot) };
-        if !plausible(p) {
-            viper::log!("perfect aim:   +{slot:#x} -> {p:#x}");
-            continue;
-        }
-        let words: Vec<String> = (0..16).map(|k| alloc::format!("{:08x}", unsafe { rd::<u32>(p + 4 * k) })).collect();
-        viper::log!("perfect aim:   +{slot:#x} -> {p:#x}: {}", words.join(" "));
+        let ctl = match self.cams {
+            Some((_, cam)) if cam != 0 => {
+                let v = |o: usize| unsafe { rd::<f32>(cam + 0x1250 + o) };
+                alloc::format!(
+                    " camera control: heading {:.4} pitch {:.4} | stick +0xa70 {:.5} +0xa74 {:.5} | out {:.4} {:.4} | extra heading +0x50 {:.5} pitch +0x1f0 {:.5}, scale {:.3} {:.3} | stub calls {} mine {} kicks {} last kick {:.5} | view offset heading {:.5} = ({:.5} + shake {:.5}) x {:.3}, pitch {:.5} = ({:.5} + shake {:.5}) x {:.3}; heading shakes {} last {:.5};",
+                    v(0x10), v(0x14), v(0xa70), v(0xa74), v(0x1c30), v(0x1c34), v(0x50), v(0x1f0), v(0x4c), v(0x1ec),
+                    AIM_CAM_CALLS.load(Ordering::Relaxed), AIM_CAM_HITS.load(Ordering::Relaxed), AIM_CAM_KICKS.load(Ordering::Relaxed),
+                    f32::from_bits(AIM_CAM_LAST.load(Ordering::Relaxed)),
+                    v(0x1ca0), v(0x388), v(0x390), v(0x38c), v(0x1ca4), v(0x520), v(0x528), v(0x524),
+                    AIM_CAM_SHAKES.load(Ordering::Relaxed), f32::from_bits(AIM_CAM_SHAKE.load(Ordering::Relaxed))
+                )
+            }
+            _ => String::new(),
+        };
+        self.lines += 1;
+        viper::log!(
+            "perfect aim: aim point {:.2} {:.2} {:.2} (pitch {:.1} deg);{ctl} writes since last: {}{}",
+            aim[0],
+            aim[1],
+            aim[2],
+            pitch,
+            if parts.is_empty() { "none".into() } else { parts.join(" | ") },
+            match watch::overflow() {
+                0 => String::new(),
+                n => alloc::format!(" (overflow {n})"),
+            }
+        );
     }
 }
 
@@ -604,22 +818,16 @@ const VEHICLE_REPAIR: usize = 0;
 const VEHICLE_FLIP: usize = 1;
 const VEHICLE_BOOST: usize = 2;
 const VEHICLE_INVINCIBLE: usize = 3;
-const VEHICLE_OWNER_PROBE: usize = 4;
-/// The most differing words the owner probe logs.
-const OWNER_PROBE_LINES: usize = 300;
 /// The speed "Boost" sends the vehicle forward at, in m/s (about 180 km/h).
 const BOOST_SPEED: f32 = 50.0;
 const PLAYER_HEAL: usize = 0;
 const PLAYER_INVINCIBLE: usize = 1;
 const PLAYER_AMMO: usize = 2;
-const PLAYER_STAMINA: usize = 3;
-const PLAYER_RUN: usize = 4;
-const PLAYER_WEAPONS: usize = 5;
-const PLAYER_PROBE: usize = 6;
+const PLAYER_PERFECT_AIM: usize = 3;
+const PLAYER_STAMINA: usize = 4;
+const PLAYER_RUN: usize = 5;
+const PLAYER_WEAPONS: usize = 6;
 const PLAYER_NEVER_WANTED: usize = 7;
-const PLAYER_PERFECT_AIM: usize = 8;
-/// The most differing words the restriction probe logs.
-const PROBE_LINES: usize = 400;
 /// The sprint multiplier of "Fast run".
 const FAST_RUN: f32 = 1.5;
 
@@ -918,10 +1126,6 @@ struct TrainerMenu {
     weapons: Vec<Weapon>,
     /// The spawn categories shown (those with a vehicle), in row order.
     shown_cats: Vec<&'static str>,
-    /// Restriction probe: the player's object at the first two presses.
-    probe: Vec<Vec<u8>>,
-    /// Owner probe: the first vehicle's object and whether it was a spawned one.
-    owner_probe: Option<(Vec<u8>, bool)>,
     /// "Weapons anywhere": switch the player's weapons back on whenever the game turns them off.
     weapons_anywhere: bool,
     /// How often the game had turned them off (logged at the first few).
@@ -938,6 +1142,8 @@ struct TrainerMenu {
     perfect_aim: bool,
     /// Perfect-aim diagnostics.
     aim_log: AimLog,
+    /// Perfect-aim diagnostics: the camera search.
+    aim_watch: AimWatch,
     /// "Slow time in menu" (World page); on by default (see `Default`).
     menu_slow: bool,
     /// Time is slowed now because the menu is open.
@@ -1033,109 +1239,16 @@ impl TrainerMenu {
                 Row::action("Heal").description("Full health; gets you up if you're down."),
                 Row::toggle("Invincible", me.is_invincible()?).description("You take no damage from anything."),
                 Row::toggle("Infinite ammo", me.has_infinite_ammo()).description("No reloading, and ammo never runs out."),
+                Row::toggle("Perfect aim", self.perfect_aim)
+                    .description("No spread or bloom: the reticle stays at its smallest and every shot lands dead centre."),
                 Row::toggle("Infinite stamina", me.has_infinite_stamina()?).description("Sprint and swim without tiring."),
                 Row::toggle("Fast run", me.run_speed() > 1.0).description("Sprint half again as fast."),
                 Row::toggle("Weapons anywhere", self.weapons_anywhere)
                     .description("Switches your weapons back on wherever the game turns them off (at home, for instance)."),
-                Row::action("Restriction probe").description(
-                    "Where the game won't let you draw a weapon: press twice, a few seconds apart. Then where it lets you: once more.",
-                ),
                 Row::toggle("Never wanted", self.never_wanted)
                     .description("No wanted level at all: stars are cleared and the police ignore your crimes."),
-                Row::toggle("Perfect aim", self.perfect_aim)
-                    .description("No spread or bloom: the reticle stays at its smallest and every shot lands dead centre."),
             ],
         ))
-    }
-}
-
-impl TrainerMenu {
-    /// One press of the restriction probe. Presses 1 and 2 (where the game blocks weapons) copy
-    /// the player's object; press 3 (where it doesn't) logs the 4-byte words that were the same at
-    /// presses 1 and 2 but differ now: what the game holds while the restriction is on. Words that
-    /// changed between 1 and 2 (position, timers, animation) are left out as noise.
-    fn probe_step(&mut self, g: &Game<'_>) -> Result<()> {
-        use viper::__private::rt::engine;
-        let now = engine::Pool::Peds.copy_of(engine::local_ped());
-        if now.is_empty() {
-            return Err(Error::NotInGame);
-        }
-        if self.probe.len() < 2 {
-            self.probe.push(now);
-            if self.probe.len() == 1 {
-                say(g, "Probe 1 of 3 noted. Wait a few seconds here, then press again");
-            } else {
-                say(g, "Probe 2 of 3 noted. Now go where you can draw a weapon, then press again");
-            }
-            return Ok(());
-        }
-        let (a, b) = (&self.probe[0], &self.probe[1]);
-        let n = a.len().min(b.len()).min(now.len()) / 4;
-        let word = |v: &[u8], i: usize| u32::from_le_bytes([v[4 * i], v[4 * i + 1], v[4 * i + 2], v[4 * i + 3]]);
-        let mut found = 0usize;
-        viper::log!("restriction probe: player object {} bytes; words the same while blocked (1, 2) but not when free (3):", a.len());
-        for i in 0..n {
-            let (wa, wb, wc) = (word(a, i), word(b, i), word(&now, i));
-            if wa == wb && wb != wc {
-                if found < PROBE_LINES {
-                    viper::log!("restriction probe: +{:#06x} blocked {:#010x} free {:#010x} (bits {:#010x})", 4 * i, wa, wc, wa ^ wc);
-                }
-                found += 1;
-            }
-        }
-        viper::log!("restriction probe: {found} words differ");
-        self.probe.clear();
-        say(g, &alloc::format!("Probe done: {found} differences written to viper.log"));
-        Ok(())
-    }
-}
-
-impl TrainerMenu {
-    /// One press of the owner probe: the first copies the object of the vehicle the player is in,
-    /// the second compares the vehicle the player is in then with it and logs the 4-byte words
-    /// that differ in one or two bits (flags; positions, pointers and counters differ in many),
-    /// to find what makes a vehicle the player's.
-    fn owner_probe_step(&mut self, g: &Game<'_>) -> Result<()> {
-        use viper::__private::rt::engine;
-        let me = g.player()?;
-        let car = me.vehicle()?.ok_or(Error::Refused("get into a vehicle first"))?;
-        let spawned = was_spawned(&car);
-        let now = engine::Pool::Vehicles.copy_of(car.id().0);
-        if now.is_empty() {
-            return Err(Error::EntityGone);
-        }
-        let Some((first, first_spawned)) = self.owner_probe.take() else {
-            self.owner_probe = Some((now, spawned));
-            say(g, &alloc::format!(
-                "Owner probe 1 of 2 noted ({}). Now get into {} and press again",
-                if spawned { "a spawned car" } else { "your own car" },
-                if spawned { "your own car" } else { "a car the trainer spawned" }
-            ));
-            return Ok(());
-        };
-        if first_spawned == spawned {
-            self.owner_probe = Some((first, first_spawned));
-            say(g, "Owner probe: this one is the same kind as the first; get into the other kind");
-            return Ok(());
-        }
-        let (own, other) = if spawned { (&first, &now) } else { (&now, &first) };
-        let n = own.len().min(other.len()) / 4;
-        let word = |v: &[u8], i: usize| u32::from_le_bytes([v[4 * i], v[4 * i + 1], v[4 * i + 2], v[4 * i + 3]]);
-        let mut found = 0usize;
-        viper::log!("owner probe: vehicle object {} bytes; words differing in 1-2 bits, own car vs spawned car:", own.len());
-        for i in 0..n {
-            let (a, b) = (word(own, i), word(other, i));
-            let bits = (a ^ b).count_ones();
-            if (1..=2).contains(&bits) {
-                if found < OWNER_PROBE_LINES {
-                    viper::log!("owner probe: +{:#06x} own {:#010x} spawned {:#010x} (bits {:#010x})", 4 * i, a, b, a ^ b);
-                }
-                found += 1;
-            }
-        }
-        viper::log!("owner probe: {found} words differ in 1-2 bits");
-        say(g, &alloc::format!("Owner probe done: {found} differences written to viper.log"));
-        Ok(())
     }
 }
 
@@ -1158,9 +1271,6 @@ impl TrainerMenu {
                 Row::action("Flip upright").description("Puts it back on its wheels."),
                 Row::action("Boost").description("Shoots it forward."),
                 Row::toggle("Invincible vehicle", invincible).description("The vehicle you're in takes no damage."),
-                Row::action("Owner probe").description(
-                    "Press once sitting in your own car (one the game gave you), once in a car the trainer spawned.",
-                ),
             ],
         )
     }
@@ -1196,7 +1306,7 @@ impl MenuHandler for TrainerMenu {
         self.log_missing();
         Ok(Page::new(
             MAIN,
-            "VIper",
+            "GTA VI Trainer",
             alloc::vec![
                 Row::submenu("Spawn vehicle").description("Pick a vehicle to spawn next to you."),
                 Row::submenu("Player").description("Health, invincibility, ammo, stamina, speed."),
@@ -1383,7 +1493,6 @@ impl MenuHandler for TrainerMenu {
                     say(g, &alloc::format!("{name}: {MENU_AMMO} rounds"));
                 }
             }
-            Event::Selected { page: VEHICLE, row: VEHICLE_OWNER_PROBE } => self.owner_probe_step(g)?,
             Event::Selected { page: VEHICLE, row } => {
                 let what = with_vehicle(g, |v| match row {
                     VEHICLE_REPAIR => v.repair().map(|_| "Repaired"),
@@ -1412,7 +1521,6 @@ impl MenuHandler for TrainerMenu {
                 g.player()?.heal()?;
                 say(g, "Healed");
             }
-            Event::Selected { page: PLAYER, row: PLAYER_PROBE } => self.probe_step(g)?,
             Event::Toggled { page: PLAYER, row: PLAYER_NEVER_WANTED, on } => {
                 g.player()?.never_wanted(on)?;
                 self.never_wanted = on;
@@ -1421,11 +1529,11 @@ impl MenuHandler for TrainerMenu {
             Event::Toggled { page: PLAYER, row: PLAYER_PERFECT_AIM, on } => {
                 self.perfect_aim = on;
                 aim_at(g, on);
+                if !on {
+                    self.aim_watch.off();
+                }
                 let [r, l] = [AIM_RIGHT.load(Ordering::Relaxed), AIM_LEFT.load(Ordering::Relaxed)];
                 viper::log!("perfect aim: {}; hand weapons {r:#x} / {l:#x}", on_off(on));
-                if on {
-                    aim_dump_info(r);
-                }
                 say(g, &alloc::format!("Perfect aim: {}", on_off(on)));
             }
             Event::Toggled { page: PLAYER, row: PLAYER_WEAPONS, on } => {
@@ -1461,6 +1569,7 @@ impl MenuHandler for TrainerMenu {
     fn tick(&mut self, g: &Game<'_>, open: bool) {
         // Perfect aim follows weapon switches (a new weapon is a new object).
         if self.perfect_aim {
+            self.aim_watch.tick(g);
             aim_at(g, true);
             self.aim_log.tick();
         }

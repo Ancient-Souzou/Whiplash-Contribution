@@ -33,6 +33,37 @@
 //! The air of a room is lit by the same probes: without rays they hold the
 //! sky's light indoors too, a brown veil at sunset. `VICTORY_AMBIENT_AIR`
 //! bounds what the air scatters by a multiple of the light around.
+//!
+//! Reflections are traced too, at half the picture's size: rays the
+//! title's screen-space march resolves (`CS_ResolveScreenSpace`) take the
+//! light seen on screen; the others go to the structures, find nothing, and
+//! `CS_RayMiss` gives each the sky's light from the sky's cube maps (in a
+//! cutscene frame, capture haze2: 10 to 30 against 0.01 to 0.1 for the room
+//! the eyes and floors are in, and blue). `VICTORY_AMBIENT_SPECULAR` puts in,
+//! right after that program, the same estimate taken along the reflected
+//! direction ([`Role::Miss`]); the screen-space resolve that comes next
+//! still writes what it found over it.
+//!
+//! `VICTORY_AMBIENT_REFLECT=<multiple>` holds the reflections, right after
+//! the programs that resolve them for the last time
+//! (`VICTORY_AMBIENT_REFLECT_IN=<text>[,<text>]`, texts in their names;
+//! unset: the opaque and the alpha layers' temporal resolves), to no more
+//! than that multiple of the light around, hue kept ([`Role::Reflect`]). It
+//! needs no ray-miss program and no depth: a net under the stand-in above
+//! (the alpha layer, frames before the light was kept, glare the screen-space
+//! march found). From avatarmanz/VIctory-7900XTX#314 (Serph91P; the idea and
+//! the switch's name beloooo's) and Trexies' Whiplash floor-shimmer patch
+//! (the same hold after `CS_ResolveScreenSpace`, an R11G11B10 image: name it
+//! in `VICTORY_AMBIENT_REFLECT_IN` to have that).
+//!
+//! `VICTORY_REFLECT_FIX=1` (off by default, A/B-able) is the two together:
+//! the ray-miss program runs again whatever `VICTORY_SKIP_PIPELINES` says,
+//! its opaque rays take the estimate along the reflected direction (share 1,
+//! without a depth the light around), water keeps the title's sky, and the
+//! resolved reflections are held to 3 times the light around (what the
+//! stand-in itself may reach). Each part's own variable still sets it.
+
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 use std::sync::{Mutex, OnceLock};
 
@@ -51,6 +82,54 @@ pub(crate) enum Role {
     /// Adds the lamps' light to what the air scatters (the last program
     /// that writes that volume before it is summed up along the view).
     Air,
+    /// Gives the reflection rays that found nothing the sky's light
+    /// (`CS_RayMiss`, not `CS_RayMiss_Volumetrics` nor the screen probes').
+    Miss,
+    /// Resolves the reflections for the last time in a frame
+    /// (`VICTORY_AMBIENT_REFLECT`): held to a multiple of the light around.
+    Reflect,
+}
+
+/// `VICTORY_REFLECT_FIX=1`, or named in `VICTORY_AB`: the stand-in for
+/// reflections and the hold together, the ray-miss skip set aside.
+pub(crate) fn fix_asked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_REFLECT_FIX").is_some_and(|v| v == "1") || ab_pick("VICTORY_REFLECT_FIX").is_some();
+        if on {
+            tracing::info!(
+                specular = ?specular(),
+                bound = bound_asked(),
+                held = reflect(),
+                after = ?reflect_in(),
+                "reflections without rays: the stand-in and the hold together (VICTORY_REFLECT_FIX)"
+            );
+        }
+        on
+    })
+}
+
+/// Whether the fix acts now (its A/B phase).
+pub(crate) fn fix_now() -> bool {
+    fix_asked() && ab_pick("VICTORY_REFLECT_FIX").unwrap_or(true)
+}
+
+/// Whether the reflections' stand-ins act now: always, but in the off phases
+/// of the fix's A/B.
+fn reflections_now() -> bool {
+    !fix_asked() || fix_now()
+}
+
+fn ab_pick(switch: &str) -> Option<bool> {
+    #[cfg(feature = "diagnostics")]
+    {
+        crate::ab::pick(switch)
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        let _ = switch;
+        None
+    }
 }
 
 /// The program's part in this, by its name in the container.
@@ -62,9 +141,27 @@ pub(crate) fn role(container: &[u8]) -> Option<Role> {
         Some(Role::Radiance)
     } else if has(b"CS_AccumulateLocalLightInscatteringVolume") {
         Some(Role::Air)
+    } else if is_miss(container) {
+        Some(Role::Miss)
+    } else if is_reflect(container, reflect_in()) {
+        Some(Role::Reflect)
     } else {
         None
     }
+}
+
+/// `CS_RayMiss_` and the eight hex digits of a variant's hash.
+fn is_miss(container: &[u8]) -> bool {
+    const NAME: &[u8] = b"CS_RayMiss_";
+    container.windows(NAME.len() + 9).any(|w| {
+        w.starts_with(NAME) && w[NAME.len()..NAME.len() + 8].iter().all(u8::is_ascii_hexdigit) && w[NAME.len() + 8] == b'_'
+    })
+}
+
+/// Whether the container is one of the programs the reflections' hold
+/// follows (looked for last: no text takes a program of the other roles).
+fn is_reflect(container: &[u8], names: &[String]) -> bool {
+    names.iter().any(|name| container.windows(name.len()).any(|w| w == name.as_bytes()))
 }
 
 /// Where the resolve writes the diffuse light (R9G9B9E5 as 32-bit integers)
@@ -75,6 +172,25 @@ pub(crate) const DEPTH: (u8, u32) = (0, 464);
 pub(crate) const RADIANCE: (u8, u32) = (1, 16);
 /// Where the light the air scatters is.
 pub(crate) const AIR: (u8, u32) = (1, 32);
+/// Where the miss program writes the reflected light (R11G11B10, half the
+/// picture's size) and where it reads the depth it is given (a 32-bit depth
+/// of the picture's size).
+pub(crate) const MISS_LIGHT: (u8, u32) = (1, 104);
+pub(crate) const MISS_DEPTH: (u8, u32) = (0, 1000);
+/// The miss program's first root constant: which surfaces its rays are of.
+/// Where the reflections' resolves write them: the first of these places
+/// that holds a 2D image of their kind (#314: the opaque surfaces' temporal
+/// resolve has it at the first, the transparent ones' at the second;
+/// Whiplash: `CS_ResolveScreenSpace` at the first). From those forks, NOT
+/// yet seen in this tree: the lines "a view the reflections' program writes"
+/// list what is really there.
+pub(crate) const REFLECTIONS: [(u8, u32); 2] = [(1, 128), (1, 136)];
+/// Their kinds: R9G9B9E5 as 32-bit integers (the temporal resolves) and
+/// R11G11B10_FLOAT (the screen-space resolve).
+pub(crate) const REFLECTIONS_PACKED: i32 = 42;
+pub(crate) const REFLECTIONS_FLOAT: i32 = 26;
+pub(crate) const MISS_OPAQUE: u32 = 0;
+pub(crate) const MISS_ALPHA: u32 = 1;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Set {
@@ -132,10 +248,147 @@ fn parse_band(set: &str) -> Option<Band> {
     Some(Band { least, most, level })
 }
 
-/// Whether the stand-in is on: set, and the title's rays find nothing (or
-/// the band is asked for with them).
+/// Whether a stand-in is on: for the diffuse light, set, and the title's
+/// rays find nothing (or the band is asked for with them); for reflections
+/// (`VICTORY_AMBIENT_SPECULAR`), set, and the rays find nothing.
 pub(crate) fn on() -> bool {
-    set() != Set::Off && (rt_band().is_some() || !crate::pipeline::builder_runs())
+    (set() != Set::Off && (rt_band().is_some() || !crate::pipeline::builder_runs()))
+        || (specular().is_some() && !crate::pipeline::builder_runs())
+}
+
+/// `VICTORY_AMBIENT_SPECULAR=<share>[,<sky>]`: reflections whose rays found
+/// nothing take `share` of the estimate along the reflected direction
+/// instead of the sky's light; `sky` (0 to 1, 0 if not given) of them stays
+/// the title's sky, made no brighter than the estimate. Unset or 0: the
+/// title's sky.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Specular {
+    share: f32,
+    sky: f32,
+}
+
+fn parse_specular(set: &str) -> Option<Specular> {
+    let mut parts = set.split(',').map(|t| t.trim().parse::<f32>().ok().filter(|v| v.is_finite()));
+    let share = parts.next().flatten().filter(|v| *v > 0.0)?;
+    let sky = parts.next().flatten().map_or(0.0, |v| v.clamp(0.0, 1.0));
+    Some(Specular { share, sky })
+}
+
+fn specular() -> Option<Specular> {
+    static SET: OnceLock<Option<Specular>> = OnceLock::new();
+    *SET.get_or_init(|| match std::env::var("VICTORY_AMBIENT_SPECULAR") {
+        Ok(set) => parse_specular(&set),
+        // With the fix and no word of its own: all of the estimate.
+        Err(_) => fix_named().then_some(Specular { share: 1.0, sky: 0.0 }),
+    })
+}
+
+/// [`fix_asked`] for the parts' defaults (it reads them for its line).
+fn fix_named() -> bool {
+    std::env::var_os("VICTORY_REFLECT_FIX").is_some_and(|v| v == "1") || ab_pick("VICTORY_REFLECT_FIX").is_some()
+}
+
+/// The most a reflection may hold, as a multiple of the light around
+/// (`VICTORY_AMBIENT_REFLECT=<multiple>`; unset, `0` or `off`: the title's
+/// own; unset with the fix: 3, the most the stand-in's own estimate reaches).
+/// Like the rest it acts only while `VICTORY_AMBIENT` is set and the builder
+/// does not run.
+fn reflect() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| match std::env::var("VICTORY_AMBIENT_REFLECT") {
+        Ok(set) => parse_reflect(&set),
+        Err(_) if fix_named() => 3.0,
+        Err(_) => 0.0,
+    })
+}
+
+fn parse_reflect(set: &str) -> f32 {
+    set.trim().parse().ok().filter(|v: &f32| v.is_finite() && *v > 0.0).unwrap_or(0.0)
+}
+
+/// The texts in the names of the programs the hold follows
+/// (`VICTORY_AMBIENT_REFLECT_IN`); none while the hold is off.
+fn reflect_in() -> &'static [String] {
+    static SET: OnceLock<Vec<String>> = OnceLock::new();
+    SET.get_or_init(|| {
+        if reflect() == 0.0 {
+            return Vec::new();
+        }
+        let text = std::env::var("VICTORY_AMBIENT_REFLECT_IN")
+            .unwrap_or_else(|_| "CS_TemporalResolve2_Opaque,CS_TemporalResolve1_Alpha".to_owned());
+        parse_reflect_in(&text)
+    })
+}
+
+fn parse_reflect_in(text: &str) -> Vec<String> {
+    text.split(',').map(str::trim).filter(|t| t.len() >= 6).map(str::to_owned).collect()
+}
+
+/// What came of a dispatch of a program the hold follows, for the line.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum ReflectNote {
+    Held,
+    /// Before a frame's light was kept and its points gathered.
+    NotReady,
+    /// No image of the kind where it is looked for.
+    Other,
+    /// A dispatch of no groups: nothing written, nothing to hold.
+    Empty,
+    /// The A/B's off phase.
+    Off,
+}
+
+/// Counts what came of such a dispatch; every ten seconds an info line says
+/// it, so a run shows whether the hold ran.
+pub(crate) fn note_reflect(note: ReflectNote) {
+    use AtomicOrdering::Relaxed;
+    static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+    COUNTS[note as usize].fetch_add(1, Relaxed);
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    let Some(since) = *last else {
+        *last = Some(now);
+        return;
+    };
+    if now.duration_since(since).as_secs_f32() < 10.0 {
+        return;
+    }
+    *last = Some(now);
+    let [held, not_ready, other, empty, off] = [0, 1, 2, 3, 4].map(|i| COUNTS[i].swap(0, Relaxed));
+    tracing::info!(
+        "reflections held to {} times the light around (VICTORY_AMBIENT_REFLECT) in the last {:.0} s: \
+         {held} dispatches of their resolves followed, {not_ready} before the light around was known, \
+         {other} with no image of the kind where it is looked for, {empty} of no groups, {off} in the A/B's off phases",
+        reflect(),
+        now.duration_since(since).as_secs_f32(),
+    );
+}
+
+/// Whether `pipeline` is new to the list of views below (16 at most).
+pub(crate) fn reflect_views_new(pipeline: u64) -> bool {
+    static SEEN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.contains(&pipeline) || seen.len() >= 16 {
+        return false;
+    }
+    seen.push(pipeline);
+    true
+}
+
+/// Says an image a program the hold follows writes through a table: once a
+/// pipeline, the way to find where its reflections are ([`REFLECTIONS`]).
+pub(crate) fn note_reflect_view(name: &str, slot: u8, offset: u32, desc: Option<&D3D12_RESOURCE_DESC>) {
+    tracing::info!(
+        name,
+        slot,
+        offset,
+        format = desc.map(|d| d.Format.0),
+        width = desc.map(|d| d.Width),
+        height = desc.map(|d| d.Height),
+        dimension = desc.map(|d| d.Dimension.0),
+        "a view the reflections' program writes"
+    );
 }
 
 /// The title's leftover light is kept between these multiples of the
@@ -376,7 +629,93 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
 }
 #endif
 
-#ifdef RAISE
+#ifdef REFLECT
+RWTexture2D<float3> reflected : register(u0);
+// Each texel of the reflections' image (half the picture's size): the light
+// the points around send along the reflected direction, as `raise` takes it
+// along the normal; `level` is the share, `constant` the share of the
+// title's sky kept, made no brighter than that.
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void reflect_light(uint3 at : SV_DispatchThreadID) {
+    uint w, h;
+    reflected.GetDimensions(w, h);
+    if (at.x >= w || at.y >= h) return;
+    float2 size = float2(width, height);
+    int2 p = int2((float2(at.xy) + 0.5) * size / float2(w, h));
+    float3 c = seen(p, size);
+    // Nothing is reflected by the sky.
+    if (c.z >= 999.0) return;
+    float3 l = seen(p + int2(-1, 0), size), r = seen(p + int2(1, 0), size);
+    float3 u = seen(p + int2(0, -1), size), d = seen(p + int2(0, 1), size);
+    float3 dx = abs(l.z - c.z) < abs(r.z - c.z) ? c - l : r - c;
+    float3 dy = abs(u.z - c.z) < abs(d.z - c.z) ? c - u : d - c;
+    float3 n = normalize(cross(dy, dx) + float3(0, 0, -1e-9));
+    if (dot(n, c) > 0.0) n = -n;
+    float3 v = normalize(c);
+    float3 ray = v - 2.0 * dot(v, n) * n;
+    float2 g = (float2(p) + 0.5) / size * float2(PX, PY) - 0.5;
+    int2 g0 = int2(floor(g));
+    float2 f = g - float2(g0);
+    float4 sr = 0, sg = 0, sb = 0;
+    float sum = 0;
+    for (int k = 0; k < 4; k++) {
+        int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX, PY) - 1);
+        float z = seen(int2((float2(q) + 0.5) * size / float2(PX, PY)), size).z;
+        float2 b = float2(k & 1 ? f.x : 1 - f.x, k >> 1 ? f.y : 1 - f.y);
+        float wgt = (b.x * b.y + 1e-3) / (0.02 + abs(z - c.z) / c.z);
+        uint at0 = (q.y * PX + q.x) * 3;
+        sr += wgt * points[at0];
+        sg += wgt * points[at0 + 1];
+        sb += wgt * points[at0 + 2];
+        sum += wgt;
+    }
+    float3 all = float3(sr.w, sg.w, sb.w) / sum;
+    // Radiance from the first moments: three times the direction's share
+    // for an even spread of directions, a little less for a smooth image.
+    float3 found = all + 2.0 * float3(dot(sr.xyz, ray), dot(sg.xyz, ray), dot(sb.xyz, ray)) / sum;
+    found = clamp(found, 0.1 * all, 3.0 * all);
+    found = lerp(found, cells[CELLS].rgb, 0.2) * level;
+    found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
+    float3 was = reflected[at.xy];
+    was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
+    float has = dot(was, LUMA);
+    was *= min(1.0, dot(found, LUMA) / max(has, 1e-6));
+    reflected[at.xy] = lerp(found, was, constant);
+}
+#endif
+
+#ifdef BOUND
+RWTexture2D<float3> reflected : register(u0);
+// The same image where the scene's depth was not among the program's tables
+// (no point, no normal, so no reflected direction): each texel takes the
+// light the points around the surface seen there hold, whatever its
+// direction, and the room's slow mean before any point was gathered
+// (`strength`: 1 once they were). `level` and `constant` as above.
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void bound_light(uint3 at : SV_DispatchThreadID) {
+    uint w, h;
+    reflected.GetDimensions(w, h);
+    if (at.x >= w || at.y >= h) return;
+    float3 found = cells[CELLS].rgb;
+    if (strength > 0.0) {
+        uint2 q = min(uint2((float2(at.xy) + 0.5) / float2(w, h) * float2(PX, PY)), uint2(PX - 1, PY - 1));
+        uint at0 = (q.y * PX + q.x) * 3;
+        float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
+        found = lerp(seen_there, found, 0.2);
+    }
+    found *= level;
+    found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
+    float3 was = reflected[at.xy];
+    was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
+    float has = dot(was, LUMA);
+    was *= min(1.0, dot(found, LUMA) / max(has, 1e-6));
+    reflected[at.xy] = lerp(found, was, constant);
+}
+#endif
+
+#if defined(RAISE) || defined(HOLD)
 RWTexture2D<uint> light : register(u0);
 float3 unpack(uint v) {
     return float3(v & 511, (v >> 9) & 511, (v >> 18) & 511) * exp2(float(v >> 27) - 24.0);
@@ -390,6 +729,59 @@ uint pack(float3 c) {
     uint3 m = min(uint3(c * scale + 0.5), 511u);
     return m.r | (m.g << 9) | (m.b << 18) | (uint(e) << 27);
 }
+#endif
+
+#if defined(HOLD) || defined(HOLDF)
+// The light around a texel of an image of w by h, as the estimate has it at
+// the four points about it, a fifth of it the room's slow mean.
+float3 around_at(uint2 at, uint w, uint h) {
+    float2 g = (float2(at) + 0.5) / float2(w, h) * float2(PX, PY) - 0.5;
+    int2 g0 = int2(floor(g));
+    float2 f = g - float2(g0);
+    float3 around = 0;
+    for (int k = 0; k < 4; k++) {
+        int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX, PY) - 1);
+        float2 b = float2(k & 1 ? f.x : 1 - f.x, k >> 1 ? f.y : 1 - f.y);
+        uint at0 = (q.y * PX + q.x) * 3;
+        around += b.x * b.y * float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
+    }
+    return lerp(around, cells[CELLS].rgb, 0.2);
+}
+#endif
+
+#ifdef HOLD
+// The reflections (R9G9B9E5): no brighter than `most` times the light
+// around, hue kept.
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void hold(uint3 at : SV_DispatchThreadID) {
+    uint w, h;
+    light.GetDimensions(w, h);
+    if (at.x >= w || at.y >= h) return;
+    float top = most * dot(around_at(at.xy, w, h), LUMA);
+    float3 c = unpack(light[at.xy]);
+    float has = dot(c, LUMA);
+    if (has > top) light[at.xy] = pack(c * (top / max(has, 1e-9)));
+}
+#endif
+
+#ifdef HOLDF
+// The same on a typed R11G11B10_FLOAT image (`CS_ResolveScreenSpace`'s).
+RWTexture2D<float3> held : register(u0);
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void hold_float(uint3 at : SV_DispatchThreadID) {
+    uint w, h;
+    held.GetDimensions(w, h);
+    if (at.x >= w || at.y >= h) return;
+    float top = most * dot(around_at(at.xy, w, h), LUMA);
+    float3 c = held[at.xy];
+    float has = dot(c, LUMA);
+    if (has > top) held[at.xy] = c * (top / max(has, 1e-9));
+}
+#endif
+
+#ifdef RAISE
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
 void raise(uint3 at : SV_DispatchThreadID) {
@@ -449,8 +841,15 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = clamp(found, 0.2 * all, 2.5 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
     float3 was = unpack(light[p]);
-    // Filter magenta garbage probes left by uninitialized/corrupted memory on AMD.
+    // Magenta/violet garbage the probes' memory held (green far under red and
+    // blue): dropped, as VIctory-Belobug-AMD does (ambient.rs, "Filter magenta
+    // garbage probes"). Seen on an RTX 5080 as a purple-blue glow on a lit
+    // sheet of paper in the prison cell; not an AMD-only fault.
     if (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
+    // And the bluer kind of it (blue over 2.5x green and over red): left as
+    // a faint violet by the line above. The sky's light keeps green above
+    // 0.4x blue, sunsets keep blue low, so neither is touched.
+    if (was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) was = 0.0;
     float left = dot(was, LUMA);
     // What the program left counts as far as it can be true: the sky's light
     // outdoors, not the blocks of other memory.
@@ -489,6 +888,12 @@ struct Pass {
     gather: ID3D12PipelineState,
     raise: ID3D12PipelineState,
     air: ID3D12PipelineState,
+    reflect: ID3D12PipelineState,
+    /// `None`: it did not compile (the others stand all the same).
+    bound: Option<ID3D12PipelineState>,
+    /// The reflections' hold, on either kind of image; `None` as above.
+    hold: Option<ID3D12PipelineState>,
+    hold_float: Option<ID3D12PipelineState>,
     cells: ID3D12Resource,
     points: ID3D12Resource,
     stats: ID3D12Resource,
@@ -521,6 +926,16 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let gather = pipeline("GATHER", s!("gather"))?;
     let raise = pipeline("RAISE", s!("raise"))?;
     let air = pipeline("AIR", s!("clear_air"))?;
+    let reflect = pipeline("REFLECT", s!("reflect_light"))?;
+    let bound = pipeline("BOUND", s!("bound_light"))
+        .inspect_err(|e| tracing::warn!(error = %e, "no stand-in for reflections without the scene's depth"))
+        .ok();
+    let hold = pipeline("HOLD", s!("hold"))
+        .inspect_err(|e| tracing::warn!(error = %e, "no hold for reflections (R9G9B9E5)"))
+        .ok();
+    let hold_float = pipeline("HOLDF", s!("hold_float"))
+        .inspect_err(|e| tracing::warn!(error = %e, "no hold for reflections (R11G11B10)"))
+        .ok();
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
     Ok(Pass {
         root: root.ok_or_else(windows::core::Error::empty)?,
@@ -530,6 +945,10 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         gather,
         raise,
         air,
+        reflect,
+        bound,
+        hold,
+        hold_float,
         cells: made(CELL_BYTES)?,
         points: made(POINT_BYTES)?,
         stats: made(256)?,
@@ -566,6 +985,29 @@ fn uav_barrier(list: &ID3D12GraphicsCommandList) {
 /// to begin with.
 static KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Whether the points have been gathered once (by either stand-in): what
+/// [`without_depth`] may read of them.
+static GATHERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `VICTORY_AMBIENT_SPECULAR_BOUND=1` (off by default): a dispatch of the miss
+/// program whose tables hold the rays' image and no depth of the picture is
+/// followed all the same, by [`without_depth`].
+///
+/// Why: in the title's first minutes (the office of the opening, sessions
+/// 2026-11-28 00:37 and 00:45) the place of the depth held a 1x1 texture and
+/// no table entry was a depth of twice the image's size, so the stand-in ran
+/// in no frame for about three minutes: 241 to 570 dispatches every ten
+/// seconds left with the sky's light, in a room a hundred times darker. Skin,
+/// glasses and eyes mirrored the sky.
+fn bound_asked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("VICTORY_AMBIENT_SPECULAR_BOUND") {
+        Ok(v) => v == "1",
+        // On with the fix.
+        Err(_) => fix_named(),
+    })
+}
+
 /// What the passes read and write, as views in the heap the list has set.
 pub(crate) struct Views {
     /// The image the title's program just wrote.
@@ -575,6 +1017,167 @@ pub(crate) struct Views {
     /// The size of the image, and how many slices it has.
     pub(crate) size: [u32; 2],
     pub(crate) slices: u32,
+    /// The size of the depth (the image's but for [`Role::Miss`]).
+    pub(crate) depth_size: [u32; 2],
+    /// The image's format (which hold [`Role::Reflect`] takes).
+    pub(crate) format: i32,
+}
+
+/// For the line every ten seconds: what the stand-in for reflections did.
+struct Said {
+    /// Dispatches of the miss program it followed, frames they were in,
+    /// and those it left as they were: of water, and before a frame's
+    /// light was kept (or no tables).
+    ran: AtomicU64,
+    frames: AtomicU64,
+    water: AtomicU64,
+    not_ready: AtomicU64,
+    /// Those followed without a depth ([`without_depth`]).
+    bound: AtomicU64,
+    last_frame: AtomicU64,
+    /// Bit 0 opaque surfaces, 1 alpha, 2 water, 3 others.
+    layers: AtomicU64,
+}
+
+static SAID_MISS: Said = Said {
+    ran: AtomicU64::new(0),
+    frames: AtomicU64::new(0),
+    water: AtomicU64::new(0),
+    not_ready: AtomicU64::new(0),
+    bound: AtomicU64::new(0),
+    last_frame: AtomicU64::new(u64::MAX),
+    layers: AtomicU64::new(0),
+};
+
+/// What came of a dispatch of the miss program, counted for the line.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum MissNote {
+    Ran(u32),
+    Water,
+    NotReady,
+    /// Followed without a depth ([`without_depth`]).
+    Bound,
+}
+
+/// Counts what came of a dispatch of the miss program; every ten seconds an
+/// info line says it, so a run shows that the stand-in ran and where.
+pub(crate) fn note_miss(note: MissNote) {
+    use AtomicOrdering::Relaxed;
+    if specular().is_none() {
+        return;
+    }
+    let s = &SAID_MISS;
+    match note {
+        MissNote::Ran(layer) => {
+            s.ran.fetch_add(1, Relaxed);
+            s.layers.fetch_or(1 << layer.min(3), Relaxed);
+            let frame = crate::frame::current();
+            if s.last_frame.swap(frame, Relaxed) != frame {
+                s.frames.fetch_add(1, Relaxed);
+            }
+        }
+        MissNote::Water => {
+            s.water.fetch_add(1, Relaxed);
+        }
+        MissNote::NotReady => {
+            s.not_ready.fetch_add(1, Relaxed);
+        }
+        MissNote::Bound => {
+            s.bound.fetch_add(1, Relaxed);
+        }
+    }
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    let Some(since) = *last else {
+        *last = Some(now);
+        return;
+    };
+    if now.duration_since(since).as_secs_f32() < 10.0 {
+        return;
+    }
+    *last = Some(now);
+    let layers = s.layers.swap(0, Relaxed);
+    let named: Vec<&str> = [(1, "opaque"), (2, "alpha"), (4, "water"), (8, "other")]
+        .iter()
+        .filter(|(bit, _)| layers & bit != 0)
+        .map(|(_, name)| *name)
+        .collect();
+    let Specular { share, sky } = specular().unwrap_or(Specular { share: 0.0, sky: 0.0 });
+    tracing::info!(
+        "a stand-in for reflections (VICTORY_AMBIENT_SPECULAR={share},{sky}) in the last {:.0} s: \
+         {} frames, {} dispatches of CS_RayMiss followed (surfaces: {}), each by an estimate along \
+         the reflected direction put in right after it (before CS_ResolveScreenSpace); {} of water or the alpha layer \
+         and {} before a frame's light was kept left as the title had them; {} without a depth among their tables \
+         given the light around instead, whatever its direction (VICTORY_AMBIENT_SPECULAR_BOUND=1: now {})",
+        now.duration_since(since).as_secs_f32(),
+        s.frames.swap(0, Relaxed),
+        s.ran.swap(0, Relaxed),
+        if named.is_empty() { "none".to_owned() } else { named.join(", ") },
+        s.water.swap(0, Relaxed),
+        s.not_ready.swap(0, Relaxed),
+        s.bound.swap(0, Relaxed),
+        if bound_asked() { "on" } else { "off" },
+    );
+}
+
+/// After a dispatch of the miss program whose tables hold the rays' image
+/// (`views.image`) and no depth of the picture, in `list` with the program's
+/// view heap set ([`bound_asked`]). No point and no normal can be had, so no
+/// reflected direction: every texel takes the light the points gathered
+/// around the surface seen there (last frame's, by its place on screen), and
+/// the room's slow mean before any were gathered. The screen-space resolve
+/// that comes next still writes what it found over it, as after [`after`].
+/// Replaces the list's compute root signature and pipeline; false if it
+/// recorded nothing (the switch is off, or no frame's light was kept yet).
+pub(crate) fn without_depth(list: &HostList, views: &Views) -> bool {
+    use std::sync::atomic::Ordering;
+    let Some(Specular { share, sky }) = specular() else {
+        return false;
+    };
+    if !bound_asked() || !reflections_now() || !KEPT.load(Ordering::Relaxed) {
+        return false;
+    }
+    let Some(pass) = pass() else {
+        return false;
+    };
+    let Some(bound) = &pass.bound else {
+        return false;
+    };
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::info!(
+            size = ?views.size,
+            share,
+            sky,
+            "a stand-in for reflections without the scene's depth (VICTORY_AMBIENT_SPECULAR_BOUND=1)"
+        );
+    });
+    list.keep(&pass.cells);
+    list.keep(&pass.points);
+    let gathered = if GATHERED.load(Ordering::Relaxed) { 1.0f32 } else { 0.0 };
+    let mut words = [0u32; 12];
+    for (to, v) in words.iter_mut().zip([share, sky, gathered]) {
+        *to = v.to_bits();
+    }
+    let l = &list.list;
+    // SAFETY: an open list with the heap of the view set; the title's program
+    // has just written the image through this view, so its texture is in the
+    // state the view needs; the pass reads no depth (the table is given the
+    // image's view, as the keep is: `draw.rs`); buffers the list keeps.
+    unsafe {
+        uav_barrier(l);
+        l.SetComputeRootSignature(&pass.root);
+        l.SetComputeRoot32BitConstants(0, 12, words.as_ptr().cast(), 0);
+        l.SetComputeRootDescriptorTable(1, views.image);
+        l.SetComputeRootDescriptorTable(2, views.image);
+        l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
+        l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
+        l.SetPipelineState(bound);
+        l.Dispatch(views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+        uav_barrier(l);
+    }
+    true
 }
 
 /// After the title's program of that role, in `list` with the program's view
@@ -585,12 +1188,40 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     let Some(pass) = pass() else {
         return false;
     };
-    let (level, constant) = match set() {
-        Set::Off => return false,
-        Set::Estimate(level) => (level, 0.0f32),
-        Set::Constant(level) => (0.0, level),
+    // The fix's off phase: reflections as the launcher has them.
+    if matches!(role, Role::Miss | Role::Reflect) && !reflections_now() {
+        if role == Role::Reflect {
+            note_reflect(ReflectNote::Off);
+        }
+        return false;
+    }
+    // The share of the estimate, and the constant (for reflections: the
+    // share of the title's sky kept); the keep runs for either stand-in.
+    let (level, constant) = match (role, set(), specular()) {
+        (Role::Miss, _, Some(s)) => (s.share, s.sky),
+        (Role::Miss, _, None) => return false,
+        (Role::Radiance, Set::Off, Some(_)) => (0.0, 0.0),
+        (_, Set::Off, _) => return false,
+        (_, Set::Estimate(level), _) => (level, 0.0f32),
+        (_, Set::Constant(level), _) => (0.0, level),
     };
-    if role != Role::Radiance && constant == 0.0 && !KEPT.load(Ordering::Relaxed) {
+    // The hold needs the estimate (not a constant) and its points.
+    let mut hold = None;
+    if role == Role::Reflect {
+        if constant > 0.0 || reflect() == 0.0 {
+            return false;
+        }
+        hold = if views.format == REFLECTIONS_FLOAT { pass.hold_float.as_ref() } else { pass.hold.as_ref() };
+        if hold.is_none() || !KEPT.load(Ordering::Relaxed) || !GATHERED.load(Ordering::Relaxed) {
+            note_reflect(ReflectNote::NotReady);
+            return false;
+        }
+    }
+    let estimate = role == Role::Miss || constant == 0.0;
+    if role != Role::Radiance && estimate && !KEPT.load(Ordering::Relaxed) {
+        if role == Role::Miss {
+            note_miss(MissNote::NotReady);
+        }
         return false;
     }
     if role == Role::Air && (constant > 0.0 || air() == 0.0) {
@@ -599,7 +1230,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     static SAID: Mutex<u32> = Mutex::new(0);
     {
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-        if *said < 4 {
+        if *said < 5 {
             *said += 1;
             tracing::info!(?role, size = ?views.size, level, constant, "a stand-in for the indirect light");
         }
@@ -613,10 +1244,14 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     for (to, v) in words.iter_mut().zip(floats) {
         *to = v.to_bits();
     }
-    words[6] = views.size[0];
-    words[7] = views.size[1];
+    words[6] = views.depth_size[0];
+    words[7] = views.depth_size[1];
     words[8] = follow(role).to_bits();
-    let (least, most) = bounds();
+    // The most the light the title left may hold, or a reflection.
+    let (least, most) = match role {
+        Role::Reflect => (0.0, reflect()),
+        _ => bounds(),
+    };
     words[9] = most.to_bits();
     words[15] = least.to_bits();
     words[10] = air().to_bits();
@@ -653,8 +1288,23 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 if constant == 0.0 {
                     run(&pass.place, 8, 9, 1);
                     run(&pass.gather, 20, 45, 1);
+                    GATHERED.store(true, Ordering::Relaxed);
                 }
                 run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+            }
+            Role::Miss => {
+                // The points afresh, from this frame's depth: the diffuse
+                // stand-in makes them later in the frame.
+                run(&pass.place, 8, 9, 1);
+                run(&pass.gather, 20, 45, 1);
+                GATHERED.store(true, Ordering::Relaxed);
+                run(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+            }
+            Role::Reflect => {
+                if let Some(hold) = hold {
+                    run(hold, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                    note_reflect(ReflectNote::Held);
+                }
             }
         }
     }
@@ -664,6 +1314,29 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every pass compiles: one that did not would take the stand-in away
+    /// at the first frame (and the one without a depth, itself alone).
+    #[test]
+    fn the_passes_compile() {
+        let passes = [
+            ("KEEP", s!("keep")),
+            ("KEEP", s!("mean")),
+            ("PLACE", s!("place")),
+            ("GATHER", s!("gather")),
+            ("RAISE", s!("raise")),
+            ("AIR", s!("clear_air")),
+            ("REFLECT", s!("reflect_light")),
+            ("BOUND", s!("bound_light")),
+            ("HOLD", s!("hold")),
+            ("HOLDF", s!("hold_float")),
+        ];
+        for (part, entry) in passes {
+            let code = crate::host::compile(&format!("#define {part}
+{SOURCE}"), entry, s!("cs_5_1"));
+            assert!(code.is_ok(), "{part}: {:?}", code.err());
+        }
+    }
 
     #[test]
     fn settings() {
@@ -687,11 +1360,42 @@ mod tests {
     }
 
     #[test]
+    fn specular_settings() {
+        assert_eq!(parse_specular(""), None);
+        assert_eq!(parse_specular("0"), None);
+        assert_eq!(parse_specular("off"), None);
+        assert_eq!(parse_specular("1"), Some(Specular { share: 1.0, sky: 0.0 }));
+        assert_eq!(parse_specular("0.6, 0.25"), Some(Specular { share: 0.6, sky: 0.25 }));
+        assert_eq!(parse_specular("0.6,7"), Some(Specular { share: 0.6, sky: 1.0 }));
+        assert_eq!(parse_specular("0.6,x"), Some(Specular { share: 0.6, sky: 0.0 }));
+    }
+
+    #[test]
     fn roles_by_name() {
         assert_eq!(role(b"..CS_ScreenProbes_TemporalResolve_a911b49c_Wrapped.."), Some(Role::Resolve));
         assert_eq!(role(b"..CS_CacheScreenSpaceRadiance_eed2fc35.."), Some(Role::Radiance));
         assert_eq!(role(b"CS_AccumulateLocalLightInscatteringVolume_7e2f5eef"), Some(Role::Air));
         assert_eq!(role(b"CS_TemporalResolve"), None);
+        assert_eq!(role(b"..CS_RayMiss_de6b91a6_Wrapped.."), Some(Role::Miss));
+        assert_eq!(role(b"..CS_RayMiss_Volumetrics_3c5d8c00_Wrapped.."), None);
+        assert_eq!(role(b"..CS_ScreenProbe_RayMiss_80a88544_Wrapped.."), None);
+    }
+
+    #[test]
+    fn the_reflections_hold() {
+        assert_eq!(parse_reflect(""), 0.0);
+        assert_eq!(parse_reflect("0"), 0.0);
+        assert_eq!(parse_reflect("off"), 0.0);
+        assert_eq!(parse_reflect(" 1.5 "), 1.5);
+        assert_eq!(parse_reflect_in(" CS_TemporalResolve2_Opaque , ,x"), vec!["CS_TemporalResolve2_Opaque".to_owned()]);
+        let names = parse_reflect_in("CS_TemporalResolve2_Opaque,CS_TemporalResolve1_Alpha");
+        assert!(is_reflect(b"..CS_TemporalResolve2_Opaque_FrameStatistics_357e0818_Wrapped..", &names));
+        assert!(is_reflect(b"..CS_TemporalResolve1_Alpha_68979fba_Wrapped..", &names));
+        // Water keeps the title's sky; the other resolves are not reflections'.
+        assert!(!is_reflect(b"..CS_TemporalResolve2_Water_357e0818_Wrapped..", &names));
+        assert!(!is_reflect(b"..CS_TemporalResolveOpaque_6297ed0c_Wrapped..", &names));
+        // Off: no program is followed.
+        assert!(!is_reflect(b"..CS_TemporalResolve1_Alpha_68979fba_Wrapped..", &[]));
     }
 
     /// The passes compile with the system's compiler and the host takes them.

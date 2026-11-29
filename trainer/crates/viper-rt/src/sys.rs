@@ -122,6 +122,50 @@ pub unsafe fn spawn_thread(f: unsafe extern "system" fn(*mut c_void) -> u32, arg
     !h.is_null()
 }
 
+/// One region of this process's address space (`VirtualQueryEx` on the current process).
+#[derive(Clone, Copy, Debug)]
+pub struct Region {
+    pub base: usize,
+    pub size: usize,
+    /// `MEM_COMMIT` 0x1000, `MEM_RESERVE` 0x2000, `MEM_FREE` 0x10000.
+    pub state: u32,
+    /// `PAGE_*` flags.
+    pub protect: u32,
+    /// `MEM_PRIVATE` 0x20000, `MEM_MAPPED` 0x40000, `MEM_IMAGE` 0x1000000.
+    pub kind: u32,
+}
+
+impl Region {
+    /// Committed, readable without a fault, and ordinary cached memory.
+    pub fn readable(&self) -> bool {
+        const OK: u32 = 0x02 | 0x04 | 0x08 | 0x20 | 0x40 | 0x80;
+        self.state == 0x1000 && self.protect & OK != 0 && self.protect & (0x100 | 0x200 | 0x400) == 0
+    }
+}
+
+/// The region containing `addr`, or `None` past the end of user space.
+pub fn query(addr: usize) -> Option<Region> {
+    let mut mbi = [0u64; 6];
+    let n = unsafe {
+        imp!(VIRTUAL_QUERY_EX: fn(isize, usize, *mut u64, usize) -> usize)(-1, addr, mbi.as_mut_ptr(), 48)
+    };
+    if n < 48 {
+        return None;
+    }
+    let w = |i: usize| (mbi[i / 8] >> (8 * (i % 8))) as u32;
+    Some(Region { base: mbi[0] as usize, size: mbi[3] as usize, state: w(32), protect: w(36), kind: w(40) })
+}
+
+/// The address of `name` in the loaded module `module` (both NUL-terminated), or 0.
+pub fn proc(module: &[u8], name: &[u8]) -> usize {
+    debug_assert!(module.ends_with(&[0]) && name.ends_with(&[0]));
+    let m = unsafe { imp!(GET_MODULE_HANDLE_A: fn(*const u8) -> usize)(module.as_ptr()) };
+    if m == 0 {
+        return 0;
+    }
+    unsafe { imp!(GET_PROC_ADDRESS: fn(usize, *const u8) -> usize)(m, name.as_ptr()) }
+}
+
 pub fn sleep_ms(ms: u32) {
     unsafe { imp!(SLEEP: fn(u32))(ms) }
 }

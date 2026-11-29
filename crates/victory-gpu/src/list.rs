@@ -856,8 +856,14 @@ fn buffer_copy(this: This, list: &crate::host::HostList, to: *mut u8, from: *con
     if len == 0 {
         return;
     }
-    if list.place_copy(to as usize, from as usize, len) {
+    let placed = list.place_copy(to as usize, from as usize, len);
+    // `VICTORY_BVH_SIZE_COPY=1`: a small copy out of the builder's sizes goes
+    // behind the list (off: never).
+    let late = !placed && crate::host::HostList::late_size_copy(to as usize, from as usize, len);
+    if placed {
         with_state(this, |_, state| state.copied());
+    } else if late {
+        list.defer_write(to, Written::From(from as u64), len);
     } else {
         list.defer_copy(to, from, len);
     }
@@ -1639,6 +1645,35 @@ extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mu
     at
 }
 
+/// `OMSetSampleMaskX(mask)` (newer lists' 0x470): which samples of a 2x2
+/// quad's pixels draws may write, 16 bits per pixel.
+/// With `VICTORY_SAMPLE_MASK=1`, draws with a pixel shader under a mask that
+/// leaves pixels out take a pipeline whose pixel shader discards them
+/// (`State::pixel_mask`), by each pixel's sample 0 bit: host targets have
+/// one sample. Off (the default), the mask is kept and nothing reads it:
+/// every draw draws every pixel, as before. The first mask that leaves
+/// samples out is logged, then their count at powers of two.
+/// (VIctory-NVIDIA `0938dd9`.)
+extern "system" fn sample_mask_x(this: This, mask: u64) {
+    #[cfg(windows)]
+    with_state(this, |_, s| s.set_sample_mask(mask));
+    #[cfg(not(windows))]
+    let _ = this;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static PARTIAL: AtomicU64 = AtomicU64::new(0);
+    if mask != u64::MAX {
+        let n = PARTIAL.fetch_add(1, Ordering::Relaxed) + 1;
+        if n.is_power_of_two() {
+            tracing::warn!(
+                n,
+                mask = format_args!("{mask:#018x}"),
+                "sample masks that leave samples out (the title's cross-fade between levels of detail); \
+                 VICTORY_SAMPLE_MASK=1 makes draws under them discard those pixels"
+            );
+        }
+    }
+}
+
 /// Draw state the host has no use for (root signatures: ours come with
 /// the pipeline; depth order and shading rate hints): any arguments,
 /// nothing returned.
@@ -2353,12 +2388,11 @@ const fn newer_slot(slot: usize) -> usize {
 
 /// Methods only newer titles' lists have. 0x490: the enhanced barrier
 /// `(group count, groups)`, with 16-byte groups `(type, count, barriers)`
-/// and 40-byte buffer barriers (title+0x95e0 builds them). 0x470 `(u64)`,
-/// called from the title's state flush with its result unused.
-/// shortcut: 0x470's purpose is unknown; ignored until a title shows it
-/// matters.
+/// and 40-byte buffer barriers (title+0x95e0 builds them). 0x470:
+/// `OMSetSampleMaskX(quad sample mask)`, from the title's state flush
+/// ([`sample_mask_x`]).
 const NEWER_METHODS: [(usize, *const ()); 3] = [
-    (142, ignored_state as *const ()),
+    (142, sample_mask_x as *const ()),
     (146, barrier_groups as *const ()),
     (148, allocate_upload as *const ()),
 ];

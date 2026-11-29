@@ -24,7 +24,7 @@ jobs:
       - uses: actions/checkout@v5
       - name: Check privacy patterns and reviewed file hashes
         shell: pwsh
-        run: ./Check-Share.ps1
+        run: ./scripts/Check-Share.ps1
 
   build-runtime:
     name: Build runtime (${{ matrix.mode }})
@@ -42,9 +42,9 @@ jobs:
         shell: pwsh
         run: |
           if ('${{ matrix.mode }}' -eq 'default') {
-            ./Build-Diagnostics.ps1 -NoDiagnostics
+            ./scripts/Build-Diagnostics.ps1 -NoDiagnostics
           } else {
-            ./Build-Diagnostics.ps1
+            ./scripts/Build-Diagnostics.ps1
           }
 
   clippy:

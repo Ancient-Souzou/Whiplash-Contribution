@@ -620,6 +620,12 @@ impl Player<'_> {
         Ok(unsafe { engine::hand_weapon_objects(self.live()?) })
     }
 
+    /// The player's ped and weapon manager addresses (diagnostics).
+    pub fn addresses(&self) -> Result<(usize, usize)> {
+        let ped = self.live()?;
+        Ok((ped, unsafe { engine::weapon_manager_of(ped) }))
+    }
+
     /// Empties the player's weapon recoil (the reticle's bloom while firing).
     pub fn clear_recoil(&self) -> Result<()> {
         unsafe { engine::clear_recoil(self.live()?) };

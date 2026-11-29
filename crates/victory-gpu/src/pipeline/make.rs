@@ -170,6 +170,15 @@ static CRASHED: [AtomicBool; MAX_SLOTS] = [const { AtomicBool::new(false) }; MAX
 static FAULT_ADDR: [AtomicU64; MAX_SLOTS] = [const { AtomicU64::new(0) }; MAX_SLOTS];
 static FAULT_RIP: [AtomicU64; MAX_SLOTS] = [const { AtomicU64::new(0) }; MAX_SLOTS];
 static NEXT_SLOT: AtomicUsize = AtomicUsize::new(0);
+/// Per worker slot: it is compiling a pipeline now (for the panel).
+static BUSY: [AtomicBool; MAX_SLOTS] = [const { AtomicBool::new(false) }; MAX_SLOTS];
+/// How many workers were started at first (for the panel).
+static WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+/// The workers compiling a pipeline now, and how many there are (0: none started yet).
+pub(crate) fn busy() -> (usize, usize) {
+    (BUSY.iter().filter(|b| b.load(Ordering::Relaxed)).count(), WORKERS.load(Ordering::Relaxed))
+}
 /// The event the handler signals (a Win32 handle).
 static CRASH_EVENT: AtomicUsize = AtomicUsize::new(0);
 /// What each slot's worker is making, and whether it takes passes over the
@@ -303,6 +312,9 @@ fn watch() {
 
 /// The worker at `slot` is gone with the pipeline it was making.
 fn lost(slot: usize) {
+    if let Some(busy) = BUSY.get(slot) {
+        busy.store(false, Ordering::Relaxed);
+    }
     let job = {
         let mut jobs = ACTIVE_JOBS.lock().unwrap_or_else(|e| e.into_inner());
         jobs.get_mut(slot).and_then(Option::take)
@@ -441,6 +453,22 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
     }
     p.made.get()?.as_ref()
+}
+
+/// The host pipeline if it is made; otherwise queues it (on first use) and
+/// returns `None` at once, for a draw that has another pipeline to fall back
+/// on meanwhile (a sample mask's twin, `super::host_pipeline_masked`).
+pub(crate) fn made_or_start(p: &Arc<Pending>) -> Option<&HostPipeline> {
+    if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
+        super::library::note_used(&p.key);
+    }
+    match p.made.get() {
+        Some(made) => made.as_ref(),
+        None => {
+            start(p, REQUESTED);
+            None
+        }
+    }
 }
 
 /// Makes `p` on this thread if it is not made yet (waiting for a worker
@@ -744,6 +772,7 @@ fn workers() -> bool {
         );
         tracing::info!(workers, "pipeline workers");
         let screens = if screens_first() { SCREEN_WORKERS } else { 0 };
+        WORKERS.store(workers + screens, Ordering::Relaxed);
         guard_start();
         for i in 0..workers + screens {
             if spawn_worker(i >= workers) {
@@ -778,7 +807,10 @@ fn spawn_worker(screens_only: bool) -> bool {
                     // (If the compiler crashes in here this thread never
                     // returns: `lost` does what follows for it.)
                     let _compile = Compile::begin(slot, &p, screens_only);
+                    let busy = BUSY.get(slot);
+                    busy.inspect(|b| b.store(true, Ordering::Relaxed));
                     p.make();
+                    busy.inspect(|b| b.store(false, Ordering::Relaxed));
                 }
                 if p.was_slow.load(Ordering::Relaxed) {
                     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());

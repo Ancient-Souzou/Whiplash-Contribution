@@ -38,6 +38,8 @@ pub mod descriptor;
 pub mod device;
 #[cfg(windows)]
 mod draw;
+#[cfg(windows)]
+pub mod dxr;
 pub mod dxgi;
 #[cfg(windows)]
 pub mod external;
@@ -107,6 +109,7 @@ mod table_cache;
 #[cfg(windows)]
 mod tiles;
 pub mod signature;
+pub mod start;
 mod switch;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod ab;

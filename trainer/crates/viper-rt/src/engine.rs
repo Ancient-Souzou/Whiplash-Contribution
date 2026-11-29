@@ -1036,6 +1036,14 @@ pub unsafe fn hand_weapon_objects(ped: usize) -> [usize; 2] {
     [get(slots, 0), get(slots, 1)]
 }
 
+/// The ped's weapon manager component (0 = none), for diagnostics.
+///
+/// # Safety
+/// `ped` must be a live `CPed`.
+pub unsafe fn weapon_manager_of(ped: usize) -> usize {
+    weapon_manager(ped)
+}
+
 /// Sets the ped's weapon recoil (the reticle's bloom, 0..1) to 0. Returns whether it had one.
 ///
 /// # Safety

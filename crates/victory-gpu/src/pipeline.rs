@@ -72,11 +72,20 @@ pub(crate) struct Shader {
     /// Which ray-tracing pass it is, if one ([`rays_off_pass`]), once asked.
     #[cfg(windows)]
     ray_pass: OnceLock<Option<&'static str>>,
+    /// Which ray-tracing-only producer it is, if one ([`dead_rt_pass`]).
+    #[cfg(windows)]
+    dead_rt: OnceLock<Option<DeadRt>>,
     /// Whether it is the title's depth pass for its CPU occlusion
     /// ([`Shader::cpu_occlusion`]), once asked.
     cpu_occlusion: OnceLock<bool>,
     /// What `crate::treecount` counts it as ([`Shader::counted`]), once asked.
     foliage: OnceLock<u8>,
+    /// A pixel shader translated for draws under the console's sample mask
+    /// ([`Shader::masked`]).
+    #[cfg(windows)]
+    masked: bool,
+    #[cfg(windows)]
+    masked_twin: OnceLock<Arc<Shader>>,
 }
 
 impl Shader {
@@ -172,8 +181,14 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 translated: OnceLock::new(),
                 #[cfg(windows)]
                 ray_pass: OnceLock::new(),
+                #[cfg(windows)]
+                dead_rt: OnceLock::new(),
                 cpu_occlusion: OnceLock::new(),
                 foliage: OnceLock::new(),
+                #[cfg(windows)]
+                masked: false,
+                #[cfg(windows)]
+                masked_twin: OnceLock::new(),
             })
         })
         .clone()
@@ -206,7 +221,7 @@ impl Shader {
             .get_or_init(|| {
                 let done = {
                     let _translation = crate::timeline::span("pipeline: translate a shader");
-                    translate(&self.container)
+                    translate(&self.container, self.masked)
                 };
                 // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
@@ -246,6 +261,31 @@ impl Shader {
 
 #[cfg(windows)]
 impl Shader {
+    /// This pixel shader as translated for draws under the console's sample
+    /// mask (`victory_shader::emit::with_pixel_mask`): another shader to
+    /// pipelines and the pipeline library (its hash ends in "-mask").
+    /// (VIctory-NVIDIA `0938dd9`; `VICTORY_SAMPLE_MASK=1`.)
+    pub(crate) fn masked(&self) -> Arc<Shader> {
+        self.masked_twin
+            .get_or_init(|| {
+                Arc::new(Shader {
+                    stage: self.stage,
+                    hash: format!("{}-mask", self.hash),
+                    container: self.container.clone(),
+                    ambient: None,
+                    probe: None,
+                    translated: OnceLock::new(),
+                    ray_pass: OnceLock::new(),
+                    dead_rt: OnceLock::new(),
+                    cpu_occlusion: OnceLock::new(),
+                    foliage: OnceLock::new(),
+                    masked: true,
+                    masked_twin: OnceLock::new(),
+                })
+            })
+            .clone()
+    }
+
     /// The console programs of the container; `None` if they are not known.
     pub(crate) fn programs(&self) -> Option<Vec<victory_shader::NativeProgram>> {
         use victory_shader::{Container, FourCC};
@@ -256,7 +296,7 @@ impl Shader {
 }
 
 #[cfg(windows)]
-fn translate(container: &[u8]) -> Result<Translated, String> {
+fn translate(container: &[u8], masked: bool) -> Result<Translated, String> {
     use victory_shader::{Container, FourCC, HwStage};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
@@ -265,7 +305,11 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         Some(part) => victory_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let host = crate::shader_cache::host_shader(container)?;
+    let host = if masked {
+        crate::shader_cache::host_shader_masked(container)?
+    } else {
+        crate::shader_cache::host_shader(container)?
+    };
     let stores = programs.is_empty() || programs.iter().any(stores);
     let threads = programs.iter().find_map(|p| match &p.io {
         victory_shader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => Some(cs.threads),
@@ -384,12 +428,18 @@ pub(crate) fn builder_rests(why: &'static str) {
     }
 }
 
+/// `VICTORY_BVH_BUILDER=1`.
+#[cfg(windows)]
+pub(crate) fn builder_allowed() -> bool {
+    static ALLOWED: OnceLock<bool> = OnceLock::new();
+    *ALLOWED.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1"))
+}
+
 /// At a dispatch of a builder pipeline: whether the builder runs (see
 /// [`Builder`]).
 #[cfg(windows)]
 pub(crate) fn builder_runs() -> bool {
-    static ALLOWED: OnceLock<bool> = OnceLock::new();
-    if !*ALLOWED.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1")) {
+    if !builder_allowed() {
         return false;
     }
     let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
@@ -477,6 +527,11 @@ struct Pipeline {
     /// (by a worker: the title may release the pipeline meanwhile).
     #[cfg(windows)]
     host: Arc<make::Pending>,
+    /// The host pipeline with its pixel shader translated for the console's
+    /// sample mask, made on the first draw under one ([`host_pipeline_masked`]);
+    /// `None` without a pixel shader.
+    #[cfg(windows)]
+    masked: OnceLock<Option<Arc<make::Pending>>>,
     /// One of the ray-tracing structure builder's ([`Builder`]).
     #[cfg(windows)]
     builder: bool,
@@ -518,6 +573,36 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     make::ready(&pipeline(this).host)
 }
 
+/// The workers compiling a pipeline now, and how many there are.
+#[cfg(windows)]
+pub(crate) fn busy() -> (usize, usize) {
+    make::busy()
+}
+
+/// The host pipeline of a title pipeline for a draw under the console's
+/// sample mask: its pixel shader discards the pixels the mask leaves out
+/// (`victory_shader::emit::with_pixel_mask`). `None` while it is being made
+/// (its first use starts that) or when there is none; the draw then takes
+/// [`host_pipeline`]. (VIctory-NVIDIA `0938dd9`; `VICTORY_SAMPLE_MASK=1`.)
+#[cfg(windows)]
+pub(crate) fn host_pipeline_masked<'a>(this: This) -> Option<&'a host::HostPipeline> {
+    if this.is_null() {
+        return None;
+    }
+    let p = pipeline(this);
+    let masked = p
+        .masked
+        .get_or_init(|| {
+            let ps = p.shaders.iter().position(|s| s.stage == "pixel")?;
+            let mut shaders = p.shaders.clone();
+            shaders[ps] = shaders[ps].masked();
+            let graphics = p.host.graphics.as_deref().map(|g| Box::new(g.clone()));
+            Some(Arc::new(make::Pending::new(shaders, graphics)))
+        })
+        .as_ref()?;
+    make::made_or_start(masked)
+}
+
 /// Host pipelines queued and not made yet.
 #[cfg(windows)]
 pub(crate) fn making() -> u64 {
@@ -557,21 +642,113 @@ fn skipped_shader(p: &Pipeline) -> Option<&str> {
         let value = std::env::var("VICTORY_SKIP_PIPELINES").unwrap_or_default();
         parse_skip_hashes(&value)
     });
-    if hashes.is_empty() {
+    if let Some(hash) = p.shaders.iter().find(|shader| hashes.contains(&shader.hash)).map(|shader| shader.hash.as_str()) {
+        return Some(hash);
+    }
+    // `VICTORY_SKIP_AB=<hashes>`: skipped like `VICTORY_SKIP_PIPELINES`
+    // while the A/B switch `VICTORY_SKIP_AB` is on (`VICTORY_AB=30,VICTORY_SKIP_AB`);
+    // without `VICTORY_AB`, always.
+    static AB_HASHES: OnceLock<Vec<String>> = OnceLock::new();
+    let ab = AB_HASHES.get_or_init(|| parse_skip_hashes(&std::env::var("VICTORY_SKIP_AB").unwrap_or_default()));
+    if ab.is_empty() || !crate::ab::pick("VICTORY_SKIP_AB").unwrap_or(true) {
         return None;
     }
-    p.shaders
-        .iter()
-        .find(|shader| hashes.contains(&shader.hash))
-        .map(|shader| shader.hash.as_str())
+    p.shaders.iter().find(|shader| ab.contains(&shader.hash)).map(|shader| shader.hash.as_str())
 }
 
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn is_skipped(this: This) -> bool {
     !this.is_null() && {
         let p = pipeline(this);
-        skipped_shader(p).is_some() || rays_off_skip(p).is_some()
+        skipped_shader(p).is_some() || rays_off_skip(p).is_some() || dead_rt_skip(p).is_some()
     }
+}
+
+/// Compute passes that only feed or walk ray-tracing structures, which with
+/// the structure builder off do work no one uses (VIctory-NVIDIA #47,
+/// `6a40762`). Unlike `VICTORY_RAYS_OFF_PASSES` (which left out the hit
+/// resolve: the "holographic" picture), the resolve and the ray activation
+/// stay.
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeadRt {
+    /// `CSComputeSkinning*`: animated meshes posed for the structures only
+    /// (the drawn skinning is `CS_PedStandardSkinning*`, `CS_PosOnlyLodSkinning*`,
+    /// `computeclothSkinning`).
+    Skin,
+    /// `CSGenerateHairVB`: hair geometry for the structures.
+    Hair,
+    /// `CS_ScreenProbes_TraceRays*_BVH*` (not the voxel or fallback forms).
+    ProbeTraceBvh,
+    /// `CS_RaytraceVBuffer*` (not the voxel or fallback forms).
+    RaytraceVBuffer,
+    /// `CS_Primary_GatherCopy` (its own switch).
+    GatherCopy,
+}
+
+#[cfg(windows)]
+fn dead_rt_pass(stage: &str, container: &[u8]) -> Option<DeadRt> {
+    if stage != "compute" {
+        return None;
+    }
+    let has = |n: &[u8]| container.windows(n.len()).any(|w| w == n);
+    if has(b"CSComputeSkinning") {
+        Some(DeadRt::Skin)
+    } else if has(b"CSGenerateHairVB") {
+        Some(DeadRt::Hair)
+    } else if has(b"CS_ScreenProbes_TraceRays") && has(b"_BVH") && !has(b"Voxels") && !has(b"Fallback") {
+        Some(DeadRt::ProbeTraceBvh)
+    } else if has(b"CS_RaytraceVBuffer") && !has(b"Voxels") && !has(b"Fallback") {
+        Some(DeadRt::RaytraceVBuffer)
+    } else if has(b"CS_Primary_GatherCopy") {
+        Some(DeadRt::GatherCopy)
+    } else {
+        None
+    }
+}
+
+/// A switch that is off unless set to 1, or switched by `VICTORY_AB`.
+#[cfg(all(windows, feature = "diagnostics"))]
+fn off_unless_asked(name: &'static str, on: &'static OnceLock<bool>) -> bool {
+    if let Some(on) = crate::ab::pick(name) {
+        return on;
+    }
+    *on.get_or_init(|| std::env::var_os(name).is_some_and(|v| v == "1"))
+}
+
+/// `VICTORY_RT_SKIP_DEAD=1` (skinning, hair, probe and v-buffer traces) and
+/// `VICTORY_RT_SKIP_GATHER_COPY=1`, both off by default, A/B-able, and never
+/// with the structure builder on. `VICTORY_RT_SKIP_DEAD` smears the water's
+/// reflections (they need the traces): `VICTORY_RT_SKIP_POSED=1` is its
+/// skinning and hair alone.
+#[cfg(all(windows, feature = "diagnostics"))]
+fn dead_rt_skip(p: &Pipeline) -> Option<&'static str> {
+    static BUILDER: OnceLock<bool> = OnceLock::new();
+    static DEAD: OnceLock<bool> = OnceLock::new();
+    static GATHER: OnceLock<bool> = OnceLock::new();
+    if *BUILDER.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1")) {
+        return None;
+    }
+    static POSED: OnceLock<bool> = OnceLock::new();
+    let dead = off_unless_asked("VICTORY_RT_SKIP_DEAD", &DEAD);
+    let gather = off_unless_asked("VICTORY_RT_SKIP_GATHER_COPY", &GATHER);
+    // `VICTORY_RT_SKIP_POSED=1` (off, A/B-able): only the skinning and the
+    // hair for the structures, which nothing drawn reads. The traces stay:
+    // with them left out (`VICTORY_RT_SKIP_DEAD`) the water's reflections,
+    // which are the title's own, smeared (Play, 2026-11-28 20:05 to
+    // 2026-11-29 01:00).
+    let posed = off_unless_asked("VICTORY_RT_SKIP_POSED", &POSED);
+    if !dead && !gather && !posed {
+        return None;
+    }
+    p.shaders.iter().find_map(|s| match (*s.dead_rt.get_or_init(|| dead_rt_pass(s.stage, &s.container)))? {
+        DeadRt::Skin if dead || posed => Some("rays off: skinning for the structures"),
+        DeadRt::Hair if dead || posed => Some("rays off: hair for the structures"),
+        DeadRt::ProbeTraceBvh if dead => Some("rays off: screen-probe structure trace"),
+        DeadRt::RaytraceVBuffer if dead => Some("rays off: v-buffer structure trace"),
+        DeadRt::GatherCopy if gather => Some("rays off: primary gather copy"),
+        _ => None,
+    })
 }
 
 /// `VICTORY_RAYS_OFF_PASSES=1` (off by default), with the structure builder
@@ -670,6 +847,7 @@ pub(crate) fn note_drop(this: This) {
         skipped_shader(p)
             .map(|hash| format!("skipped shader {hash}"))
             .or_else(|| rays_off_skip(p).map(str::to_owned))
+            .or_else(|| dead_rt_skip(p).map(str::to_owned))
             .or_else(|| make::missing(&p.host))
     };
     if let Some(why) = why {
@@ -734,6 +912,8 @@ fn hand_out(
         packet: [0; 8],
         #[cfg(windows)]
         host,
+        #[cfg(windows)]
+        masked: OnceLock::new(),
         #[cfg(windows)]
         builder,
         shaders,
@@ -1057,5 +1237,28 @@ mod tests {
                 (1, 28)
             );
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod dead_rt_tests {
+    use super::{DeadRt, dead_rt_pass};
+
+    #[test]
+    fn only_ray_tracing_producers_match() {
+        let c = |n: &[u8]| dead_rt_pass("compute", n);
+        assert_eq!(c(b"..\0CSComputeSkinningRigidVelocity_1c34db0a\0.."), Some(DeadRt::Skin));
+        assert_eq!(c(b"..\0CSGenerateHairVB_c88a8f19\0.."), Some(DeadRt::Hair));
+        assert_eq!(c(b"..\0CS_PedStandardSkinning_3\0.."), None);
+        assert_eq!(c(b"..\0CS_PosOnlyLodSkinning_0\0.."), None);
+        assert_eq!(c(b"..\0computeclothSkinning\0.."), None);
+        assert_eq!(c(b"..\0CS_ScreenProbes_TraceRays_RayBinning_BVH_Mixed\0.."), Some(DeadRt::ProbeTraceBvh));
+        assert_eq!(c(b"..\0CS_ScreenProbes_TraceRays_Voxels\0.."), None);
+        assert_eq!(c(b"..\0CS_ScreenProbes_TraceRays_Fallback_BVH\0.."), None);
+        assert_eq!(c(b"..\0CS_RaytraceVBuffer_ShaderBinning_WithFar\0.."), Some(DeadRt::RaytraceVBuffer));
+        assert_eq!(c(b"..\0CS_RaytraceVBuffer_Voxels\0.."), None);
+        assert_eq!(c(b"..\0CS_Primary_GatherCopy_0011\0.."), Some(DeadRt::GatherCopy));
+        assert_eq!(c(b"..\0CS_RaytracingResolve_0011\0.."), None);
+        assert_eq!(dead_rt_pass("vertex", b"CSComputeSkinningRigidVelocity"), None);
     }
 }

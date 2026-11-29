@@ -52,7 +52,8 @@ fn main() -> Result<()> {
 
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("xtask lives in the workspace")
-        .into()
+        .ancestors()
+        .find(|path| path.join(".victory-root").is_file())
+        .expect("xtask lives in the marked workspace")
+        .to_path_buf()
 }

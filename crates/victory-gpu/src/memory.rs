@@ -1204,6 +1204,57 @@ fn asks_size(written: &[u64], constants: &[u32], threads: Option<[u32; 3]>) -> b
         && written.first().is_some_and(|&at| crate::shadow::in_buffer(at, 1).is_some_and(|b| b.1 <= BACK))
 }
 
+/// `VICTORY_BVH_SIZE_COPY` (VIctory-NVIDIA `1788f11`): the title's small
+/// buffer copies out of the builder's compacted sizes take what the builder
+/// stored, not what title memory held at submission
+/// (`crate::host::HostList::late_size_copy`, `host/place.rs`).
+///
+/// ON whenever the builder is (`VICTORY_BVH_BUILDER=1`) since 2026-11-29,
+/// `VICTORY_BVH_SIZE_COPY=0` turns it off: runs of 2026-11-29 00:23 / 00:25,
+/// idle at spawn, equal draws: 41.1 -> 29.9 ms on the GPU, 11.2 -> 13.5 fps
+/// (and 00:06 / 00:15 in the other order). Without the builder it is off
+/// whatever the value: nothing stores sizes then.
+pub(crate) fn size_copies() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| size_copies_asked(std::env::var("VICTORY_BVH_SIZE_COPY").ok().as_deref(), crate::pipeline::builder_allowed()))
+}
+
+/// [`size_copies`] of the switch's value and whether the builder is on.
+fn size_copies_asked(value: Option<&str>, builder: bool) -> bool {
+    builder && value.is_none_or(|v| v.trim() != "0")
+}
+
+/// The 4 KiB pages the builder's programs of a size store in
+/// ([`size_copies`]).
+static SIZE_PAGES: Mutex<std::collections::BTreeSet<u64>> = Mutex::new(std::collections::BTreeSet::new());
+
+fn size_page(at: u64) {
+    SIZE_PAGES.lock().unwrap_or_else(|e| e.into_inner()).insert(at / 4096);
+}
+
+/// Whether `[at, at + len)` lies in pages the builder's programs of a size
+/// store in.
+pub(crate) fn in_size_pages(at: u64, len: u64) -> bool {
+    let pages = SIZE_PAGES.lock().unwrap_or_else(|e| e.into_inner());
+    len > 0 && (at / 4096..=(at + len - 1) / 4096).all(|p| pages.contains(&p))
+}
+
+/// With [`size_copies`]: small title buffer copies that could not be placed
+/// on the card, put behind their list (`late`) or left at submission. A line
+/// "bvh size copy" now and then, for a run nobody watches.
+pub(crate) fn size_copy_counted(late: bool) {
+    static COUNTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+    use std::sync::atomic::Ordering::Relaxed;
+    let n = COUNTS[usize::from(late)].fetch_add(1, Relaxed) + 1;
+    if late && (n.is_power_of_two() || n.is_multiple_of(5000)) {
+        tracing::info!(
+            "bvh size copy: {n} small copies out of the builder's sizes done behind their list, {} other small copies left at submission, {} size pages",
+            COUNTS[0].load(Relaxed),
+            SIZE_PAGES.lock().unwrap_or_else(|e| e.into_inner()).len()
+        );
+    }
+}
+
 /// Whether one of `lists` asks for sizes.
 pub(crate) fn asked_sizes<'a>(lists: impl Iterator<Item = &'a HostList>) -> bool {
     let mut lists = lists;
@@ -1334,6 +1385,9 @@ pub(crate) fn ready(
     let builds = use_ != Use::Reads;
     if builds && sizes_wait() && asks_size(written, constants, threads) {
         list.first_use(SIZES);
+    }
+    if builds && size_copies() && asks_size(written, constants, threads) {
+        size_page(written[0]);
     }
     // `VICTORY_SIZE_WATCH=1`: who reads the slot, and when.
     #[cfg(feature = "diagnostics")]
@@ -1503,7 +1557,50 @@ mod trace {
         /// By structure, what its size was when last seen to change.
         sizes: HashMap<u64, (u64, u64)>,
         said: u32,
+        /// By structure, where its compacted size was last asked to go.
+        slots: HashMap<u64, u64>,
+        /// The copies of the last frames to a place of a size seen: frame,
+        /// where, how big (to find copies that land on each other).
+        recent: VecDeque<(u64, u64, u64)>,
+        /// Since the last summary ([`Tally`]).
+        tally: Tally,
+        /// Since the start.
+        total: Tally,
     }
+
+    /// What the copies to a place of the compacted size came to, summed
+    /// over [`SUMMARY`] frames: the line "bvh trace summary" (not bounded by
+    /// the per-event lines' count, so the whole run is seen). From
+    /// VIctory-NVIDIA `3cf71f5`, with the run's totals beside.
+    #[derive(Default, Clone, Copy)]
+    struct Tally {
+        since: u64,
+        copies: u64,
+        /// Copies of a structure whose size never came to title memory.
+        unseen: u64,
+        /// Copies made while the size's place held another value than the
+        /// one that came: what the title read there was not the size.
+        stale: u64,
+        /// Copies that land on another copy of the same frame, or of the
+        /// [`NEAR`] frames before, and the bytes written over.
+        same: u64,
+        near: u64,
+        over: u64,
+    }
+
+    impl Tally {
+        fn add(&mut self, t: &Tally) {
+            self.copies += t.copies;
+            self.unseen += t.unseen;
+            self.stale += t.stale;
+            self.same += t.same;
+            self.near += t.near;
+            self.over += t.over;
+        }
+    }
+
+    const SUMMARY: u64 = 600;
+    const NEAR: u64 = 10;
 
     fn on() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1544,6 +1641,37 @@ mod trace {
             for i in gone.into_iter().rev() {
                 self.asked.swap_remove(i);
             }
+            while self.recent.front().is_some_and(|r| r.0 + NEAR < frame) {
+                self.recent.pop_front();
+            }
+            let t = self.tally;
+            if t.since == 0 {
+                self.tally.since = frame;
+                self.total.since = frame;
+            } else if frame >= t.since + SUMMARY {
+                self.total.add(&t);
+                let all = self.total;
+                tracing::info!(
+                    "bvh trace summary: frames {}-{frame}: {} copies to a place of the compacted size, {} of a structure whose size never came, \
+                     {} made while the size's place held another value (read stale), {} landing on a copy of the same frame and {} on one of the {NEAR} before \
+                     ({} KB written over); since frame {}: {} copies, {} never came, {} read stale, {} landing on the same frame's and {} on earlier ones ({} KB)",
+                    t.since,
+                    t.copies,
+                    t.unseen,
+                    t.stale,
+                    t.same,
+                    t.near,
+                    t.over >> 10,
+                    all.since,
+                    all.copies,
+                    all.unseen,
+                    all.stale,
+                    all.same,
+                    all.near,
+                    all.over >> 10
+                );
+                self.tally = Tally { since: frame, ..Tally::default() };
+            }
         }
 
         pub(super) fn dispatch(
@@ -1572,12 +1700,41 @@ mod trace {
                 self.say(format!("frame {frame} list {list:x}: asks mode {mode} of {structure:#x} to {at:#x}, there {was:#x}"));
                 if mode == 1 {
                     self.asked.push((frame, at, structure, was));
+                    self.slots.insert(structure, at);
                 }
             } else if threads == Some([32, 1, 1])
                 && let [from, to] = *written
                 && [from, to].iter().all(|&a| a >= 1 << 32 && crate::shadow::in_buffer(a, 1).is_none())
             {
                 let known = self.sizes.get(&from).copied();
+                // The copies to a place of the compacted size (the third
+                // constant 0xc in every run looked at).
+                if constants.get(2) == Some(&0xc) {
+                    let t = &mut self.tally;
+                    t.copies += 1;
+                    match known {
+                        None => t.unseen += 1,
+                        Some((size, _)) => {
+                            if self.slots.get(&from).is_some_and(|&at| value(at) != size) {
+                                t.stale += 1;
+                            }
+                            for &(then, there, len) in &self.recent {
+                                // (The same place again is a structure made
+                                // anew where it was: not one on another.)
+                                let over = (to + size).min(there + len).saturating_sub(to.max(there));
+                                if over > 0 && there != to {
+                                    if then == frame {
+                                        t.same += 1;
+                                    } else {
+                                        t.near += 1;
+                                    }
+                                    t.over += over;
+                                }
+                            }
+                            self.recent.push_back((frame, to, size));
+                        }
+                    }
+                }
                 self.say(format!("frame {frame} list {list:x}: copies {from:#x} to {to:#x} constants {:x?}, its size was {known:x?}", &constants[..constants.len().min(4)]));
             }
         }
@@ -1695,6 +1852,15 @@ mod dump {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn size_copies_go_with_the_builder_unless_switched_off() {
+        assert!(size_copies_asked(None, true));
+        assert!(size_copies_asked(Some("1"), true));
+        assert!(!size_copies_asked(Some(" 0 "), true));
+        assert!(!size_copies_asked(None, false));
+        assert!(!size_copies_asked(Some("1"), false));
+    }
 
     #[test]
     fn a_piece_takes_what_changed() {

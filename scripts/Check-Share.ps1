@@ -1,6 +1,6 @@
 # Read-only gate for the sanitized sharing tree. Never uploads or edits files.
 [CmdletBinding()]
-param([string]$Root = $PSScriptRoot)
+param([string]$Root = (Split-Path -Parent $PSScriptRoot))
 $ErrorActionPreference = 'Stop'
 $Root = (Resolve-Path -LiteralPath $Root).Path
 $files = New-Object 'System.Collections.Generic.List[System.IO.FileInfo]'

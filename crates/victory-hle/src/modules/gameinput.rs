@@ -149,9 +149,10 @@ fn fallback(keys: &[KeyState]) -> PadState {
 /// reach the keyboard, for the search field. Numpad and paging keys, not the
 /// arrows, Enter and Esc: those are the stand-in pad's buttons (Esc pauses).
 ///
-/// From the pad alone: LB and RB held together open the menu (F4, the
-/// trainer's menu key; both shoulders are hidden from the game while the
-/// pair is held), and B held for [`CLOSE_HOLD`] closes it from any page (F4
+/// From the pad alone: LB and RB pressed together, within [`TOGETHER`] of each
+/// other, open the menu (F4, the trainer's menu key; both shoulders are then
+/// hidden from the game until let go). One held and the other pressed later is
+/// the game's own (LB held, then RB: its item menu) and passes through. And B held for [`CLOSE_HOLD`] closes it from any page (F4
 /// again; B is hidden from the game until it is let go).
 mod trainer_pad {
     use std::sync::Mutex;
@@ -204,22 +205,57 @@ mod trainer_pad {
         KeyState { scan_code: F4.1, code_point: 0, virtual_key: F4.0, dead_key: false }
     }
 
-    /// With the menu closed: F4 while LB and RB are first held together, and
-    /// the buttons to hide from the game now (both shoulders while the pair is
-    /// held, and whatever a close left held).
+    /// How close together LB and RB must go down to open the menu. Further
+    /// apart is the game's: LB held, then RB, is its item menu.
+    const TOGETHER: Duration = Duration::from_millis(120);
+
+    /// The shoulders as last seen with the menu closed: the buttons, when LB
+    /// and RB went down, and when that was looked at.
+    static SHOULDERS: Mutex<(u32, Option<Instant>, Option<Instant>, Option<Instant>)> = Mutex::new((0, None, None, None));
+
+    /// With the menu closed: F4 when LB and RB went down together, and the
+    /// buttons to hide from the game now (both shoulders after that until let
+    /// go, and whatever a close left held).
     pub(super) fn closed(pad: &PadState) -> (Vec<KeyState>, u32) {
         if !on() {
             return (Vec::new(), 0);
         }
         const PAIR: u32 = LEFT_SHOULDER | RIGHT_SHOULDER;
         let now = Instant::now();
+        // When each shoulder went down. After a gap (the menu was open) what is
+        // held now was not pressed now.
+        let together = {
+            let mut s = SHOULDERS.lock().unwrap_or_else(|e| e.into_inner());
+            let fresh = s.3.is_some_and(|at| now - at < Duration::from_millis(250));
+            let before = if fresh { s.0 } else { pad.buttons };
+            let down = pad.buttons & !before;
+            if !fresh {
+                (s.1, s.2) = (None, None);
+            }
+            if down & LEFT_SHOULDER != 0 {
+                s.1 = Some(now);
+            }
+            if down & RIGHT_SHOULDER != 0 {
+                s.2 = Some(now);
+            }
+            if pad.buttons & LEFT_SHOULDER == 0 {
+                s.1 = None;
+            }
+            if pad.buttons & RIGHT_SHOULDER == 0 {
+                s.2 = None;
+            }
+            (s.0, s.3) = (pad.buttons, Some(now));
+            // A new press of either while both are held, the two close together.
+            down & PAIR != 0
+                && matches!((s.1, s.2), (Some(l), Some(r)) if l.max(r) - l.min(r) <= TOGETHER)
+        };
         let mut t = TOGGLE.lock().unwrap_or_else(|e| e.into_inner());
         // Hidden buttons come back once let go.
         t.1 &= pad.buttons;
-        if pad.buttons & PAIR == PAIR && t.1 & PAIR == 0 {
+        if together && t.1 & PAIR == 0 {
             t.0 = Some(now);
             t.1 |= PAIR;
-            tracing::info!("trainer menu: LB + RB on the pad, opening it");
+            tracing::info!("trainer menu: LB + RB together on the pad, opening it");
         }
         let mut keys = Vec::new();
         if t.0.is_some_and(|at| now - at < PRESS) {
@@ -603,7 +639,7 @@ impl Hub {
                 *p = PadState::default();
             }
         } else {
-            // LB + RB open it; buttons of the pair or of a close are hidden until let go.
+            // LB + RB pressed together open it; buttons of the pair or of a close are hidden until let go.
             let (more, hidden) = trainer_pad::closed(&pad);
             keys.extend(more);
             if hidden != 0 {
@@ -1373,6 +1409,10 @@ mod host {
             self.empty_until[slot] = None;
             #[allow(unused_mut)]
             let mut pad = convert(&state.Gamepad);
+            // The start without a button press (`VICTORY_AUTO_START`).
+            if victory_gpu::start::press() {
+                pad.buttons |= A;
+            }
             // The scripted keys (`VICTORY_KEYS`) also press the first
             // pad's buttons, by the stand-in pad's table: with a real pad
             // connected the stand-in is not there, and a title that listens
@@ -1408,6 +1448,11 @@ mod host {
             let mut down = scripted();
             #[cfg(not(feature = "diagnostics"))]
             let mut down = Vec::new();
+            // The start without a button press (`VICTORY_AUTO_START`) and
+            // without a pad: Enter, the stand-in pad's A (focus or not).
+            if self.empty_until.iter().all(Option::is_some) && victory_gpu::start::press() && !down.contains(&0x0D) {
+                down.push(0x0D);
+            }
             if focused() {
                 // Left/right modifier keys only, as devices report them; no
                 // mouse buttons (below 0x08).

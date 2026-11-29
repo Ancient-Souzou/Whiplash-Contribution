@@ -30,7 +30,7 @@ tables of the BCPack format (entropy models, index rank tables, control
 codes, per-format dictionaries). A BCPack stream cannot be decoded without
 exactly these tables and they cannot be derived, so they ship with VIctory
 by the project owner's decision (2026-11-23), entered as an exception in
-`xtask/src/policy.rs`. They are part of the format, not our work, and the
+`tools/xtask/src/policy.rs`. They are part of the format, not our work, and the
 repository's licence does not cover them. Nothing else of this kind is
 accepted.
 
@@ -47,7 +47,7 @@ user's dump), `test_titles`, and `cache_dir` for everything derived
    `cargo xtask install-hooks`) is an allowlist: files must have an allowed
    type, be under 704 KiB, contain no binary data or known binary
    signatures, and hold no long hex/base64 runs. Exceptions need an entry
-   with a reason in `xtask/src/policy.rs`.
+   with a reason in `tools/xtask/src/policy.rs`.
 3. At runtime, everything that writes derived data calls
    `victory_core::ensure_outside_repo`.
 4. Tests that need real files take their paths from environment variables
@@ -59,7 +59,12 @@ A follow-up commit is not enough. Rewrite history
 (`git filter-repo --path <file> --invert-paths`), force-push, and have
 everyone re-clone.
 
-Sharing integration: the current translator is about 649 KiB, so this snapshot
+Sharing integration: the current translator is about 679 KiB, so this snapshot
 uses a 704 KiB ceiling. Build.bat and Play.bat are explicit allowed names.
 Optional trainer UI/font/license and profiler-helper paths have individually
 documented exceptions; content checks remain enabled for ordinary text.
+
+November 29 dashboard update: five exact-path glyph atlases and the official
+DejaVu Sans Mono Bold font have reviewed exceptions. The font license and
+generator are included; their hashes are in OPTIONAL-COMPONENT-ASSETS.json.
+No game splash artwork or music is distributed.

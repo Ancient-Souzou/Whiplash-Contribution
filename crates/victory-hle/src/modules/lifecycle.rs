@@ -110,6 +110,7 @@ pub extern "system" fn CreateWindowExW(
     instance: HINSTANCE,
     param: *const c_void,
 ) -> HWND {
+    let asked = (width, height);
     let (x, y, width, height) = fit(parent, x, y, width, height);
     // SAFETY: the title's own arguments, forwarded (the size fitted).
     let hwnd = unsafe {
@@ -117,7 +118,7 @@ pub extern "system" fn CreateWindowExW(
             ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
         )
     };
-    hook(hwnd);
+    hook(hwnd, asked);
     hwnd
 }
 
@@ -136,6 +137,7 @@ pub extern "system" fn CreateWindowExA(
     instance: HINSTANCE,
     param: *const c_void,
 ) -> HWND {
+    let asked = (width, height);
     let (x, y, width, height) = fit(parent, x, y, width, height);
     // SAFETY: the title's own arguments, forwarded (the size fitted).
     let hwnd = unsafe {
@@ -143,7 +145,7 @@ pub extern "system" fn CreateWindowExA(
             ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
         )
     };
-    hook(hwnd);
+    hook(hwnd, asked);
     hwnd
 }
 
@@ -154,6 +156,9 @@ pub extern "system" fn CreateWindowExA(
 /// chain stretches). `VICTORY_WINDOW_MAX=WIDTHxHEIGHT` applies a smaller
 /// limit without changing the title's render targets.
 fn fit(parent: HWND, x: i32, y: i32, width: i32, height: i32) -> (i32, i32, i32, i32) {
+    if parent.is_null() && width >= 320 && height >= 200 && fullscreen_asked().is_some() {
+        ensure_dpi_aware();
+    }
     let mut area = RECT::default();
     // SAFETY: `area` receives the primary monitor's work area.
     let known =
@@ -226,8 +231,9 @@ fn fit_into(area: &RECT, width: i32, height: i32) -> (i32, i32) {
     )
 }
 
-/// Puts our procedure in front of the title's.
-fn hook(hwnd: HWND) {
+/// Puts our procedure in front of the title's; a top-level window goes
+/// borderless fullscreen if asked (`VICTORY_FULLSCREEN`).
+fn hook(hwnd: HWND, asked: (i32, i32)) {
     if hwnd.is_null() {
         return;
     }
@@ -237,6 +243,153 @@ fn hook(hwnd: HWND) {
         let title = wm::GetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC);
         wm::SetPropW(hwnd, TITLE_PROC, title as *mut c_void);
         wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
+        if wm::GetParent(hwnd).is_null() {
+            fullscreen(hwnd, asked);
+        }
+    }
+}
+
+/// The black window behind a fullscreen title whose picture does not fill
+/// the screen.
+const BACKDROP_PROP: PCWSTR = w!("victory.backdrop");
+
+/// `VICTORY_FULLSCREEN=1`: borderless fullscreen, the title's picture at its
+/// own proportions, centred, black bars around (an ultrawide screen);
+/// `=stretch`: the whole screen. Off by default (a window, as before).
+/// `VICTORY_FULLSCREEN_RES=WxH` for another screen size,
+/// `VICTORY_FULLSCREEN_BARS=0` without the black window behind.
+/// After VIctory-NVIDIA 4a0c8ea and #132 (e080431), the window part only.
+fn fullscreen_asked() -> Option<bool> {
+    let v = std::env::var_os("VICTORY_FULLSCREEN")?;
+    if v == "1" {
+        Some(false)
+    } else if v == "stretch" {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+/// Per-monitor v2 DPI awareness (`VICTORY_DPI_AWARE=0`: left as Windows
+/// has it), so a scaled 4K or ultrawide screen reports its real pixels.
+fn ensure_dpi_aware() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        if std::env::var_os("VICTORY_DPI_AWARE").is_some_and(|v| v == "0") {
+            return;
+        }
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+        // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+        const PER_MONITOR_AWARE_V2: isize = -4;
+        // SAFETY: user32 is loaded in a GUI process; the signature is the API's.
+        unsafe {
+            let user32 = GetModuleHandleW(w!("user32.dll"));
+            if !user32.is_null()
+                && let Some(proc) = GetProcAddress(user32, c"SetProcessDpiAwarenessContext".as_ptr().cast())
+            {
+                let set: unsafe extern "system" fn(isize) -> i32 = std::mem::transmute(proc);
+                let ok = set(PER_MONITOR_AWARE_V2);
+                tracing::info!(ok = ok != 0, "per-monitor v2 DPI awareness asked for");
+            }
+        }
+    });
+}
+
+/// The centred `(x, y, w, h)` of `content` inside `screen`, its proportions
+/// kept unless `stretch`.
+fn fullscreen_box(screen_w: i32, screen_h: i32, content_w: i32, content_h: i32, stretch: bool) -> (i32, i32, i32, i32) {
+    if stretch || content_w <= 0 || content_h <= 0 || screen_w <= 0 || screen_h <= 0 {
+        return (0, 0, screen_w, screen_h);
+    }
+    let scale = f64::min(f64::from(screen_w) / f64::from(content_w), f64::from(screen_h) / f64::from(content_h));
+    let w = ((f64::from(content_w) * scale).round() as i32).clamp(1, screen_w);
+    let h = ((f64::from(content_h) * scale).round() as i32).clamp(1, screen_h);
+    ((screen_w - w) / 2, (screen_h - h) / 2, w, h)
+}
+
+fn spawn_backdrop(hwnd: HWND, screen_w: i32, screen_h: i32) {
+    use windows_sys::Win32::Graphics::Gdi::{BLACK_BRUSH, GetStockObject};
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    static CLASS: std::sync::Once = std::sync::Once::new();
+    const CLASS_NAME: PCWSTR = w!("VictoryBackdrop");
+    // SAFETY: a plain black class registered once; a disabled tool window
+    // that never takes focus, placed right behind `hwnd`.
+    unsafe {
+        CLASS.call_once(|| {
+            let wc = wm::WNDCLASSEXW {
+                cbSize: size_of::<wm::WNDCLASSEXW>() as u32,
+                style: 0,
+                lpfnWndProc: Some(wm::DefWindowProcW),
+                cbClsExtra: 0,
+                cbWndExtra: 0,
+                hInstance: GetModuleHandleW(std::ptr::null()),
+                hIcon: std::ptr::null_mut(),
+                hCursor: std::ptr::null_mut(),
+                hbrBackground: GetStockObject(BLACK_BRUSH),
+                lpszMenuName: std::ptr::null(),
+                lpszClassName: CLASS_NAME,
+                hIconSm: std::ptr::null_mut(),
+            };
+            let _ = wm::RegisterClassExW(&wc);
+        });
+        let backdrop = wm::CreateWindowExW(
+            wm::WS_EX_TOOLWINDOW | wm::WS_EX_NOACTIVATE,
+            CLASS_NAME,
+            w!(""),
+            wm::WS_POPUP | wm::WS_DISABLED,
+            0,
+            0,
+            screen_w,
+            screen_h,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            GetModuleHandleW(std::ptr::null()),
+            std::ptr::null(),
+        );
+        if !backdrop.is_null() {
+            wm::SetPropW(hwnd, BACKDROP_PROP, backdrop);
+            wm::SetWindowPos(backdrop, hwnd, 0, 0, screen_w, screen_h, wm::SWP_NOACTIVATE | wm::SWP_SHOWWINDOW);
+        }
+    }
+}
+
+fn fullscreen(hwnd: HWND, (asked_w, asked_h): (i32, i32)) {
+    let Some(stretch) = fullscreen_asked() else {
+        return;
+    };
+    ensure_dpi_aware();
+    // SAFETY: this thread owns the newly created top-level window.
+    unsafe {
+        let (cw, ch) = if asked_w > 0 && asked_h > 0 {
+            (asked_w, asked_h)
+        } else {
+            let mut client = RECT::default();
+            if wm::GetClientRect(hwnd, &mut client) != 0 {
+                (client.right - client.left, client.bottom - client.top)
+            } else {
+                (0, 0)
+            }
+        };
+        let (sw, sh) = std::env::var("VICTORY_FULLSCREEN_RES")
+            .ok()
+            .as_deref()
+            .and_then(parse_window_limit)
+            .unwrap_or_else(|| (wm::GetSystemMetrics(wm::SM_CXSCREEN), wm::GetSystemMetrics(wm::SM_CYSCREEN)));
+        let (x, y, width, height) = fullscreen_box(sw, sh, cw, ch, stretch);
+        let style = wm::GetWindowLongW(hwnd, wm::GWL_STYLE) as u32;
+        let ex = wm::GetWindowLongW(hwnd, wm::GWL_EXSTYLE) as u32;
+        wm::SetWindowLongW(hwnd, wm::GWL_STYLE, ((style & !wm::WS_OVERLAPPEDWINDOW) | wm::WS_POPUP) as i32);
+        wm::SetWindowLongW(
+            hwnd,
+            wm::GWL_EXSTYLE,
+            (ex & !(wm::WS_EX_CLIENTEDGE | wm::WS_EX_WINDOWEDGE | wm::WS_EX_DLGMODALFRAME | wm::WS_EX_STATICEDGE)) as i32,
+        );
+        wm::SetWindowPos(hwnd, std::ptr::null_mut(), x, y, width, height, wm::SWP_FRAMECHANGED | wm::SWP_NOZORDER | wm::SWP_NOACTIVATE);
+        let bars = std::env::var_os("VICTORY_FULLSCREEN_BARS").is_none_or(|v| v != "0");
+        if bars && cw >= 320 && ch >= 200 && (width < sw || height < sh) {
+            spawn_backdrop(hwnd, sw, sh);
+        }
+        tracing::info!(screen = ?(sw, sh), content = ?(cw, ch), placed = ?(x, y, width, height), stretch, "borderless fullscreen");
     }
 }
 
@@ -261,11 +414,25 @@ extern "system" fn window_proc(
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_KEYMENU as usize {
         return 0;
     }
+    // The black window behind a fullscreen title stays right behind it.
+    if message == wm::WM_ACTIVATE && wparam & 0xffff != wm::WA_INACTIVE as usize {
+        // SAFETY: a window `spawn_backdrop` made for this one, if any.
+        unsafe {
+            let backdrop = wm::GetPropW(hwnd, BACKDROP_PROP);
+            if !backdrop.is_null() {
+                wm::SetWindowPos(backdrop, hwnd, 0, 0, 0, 0, wm::SWP_NOMOVE | wm::SWP_NOSIZE | wm::SWP_NOACTIVATE);
+            }
+        }
+    }
     // SAFETY: the procedure `hook` stored, called the way the system would.
     unsafe {
         let title = wm::GetPropW(hwnd, TITLE_PROC);
         if message == wm::WM_NCDESTROY {
             wm::RemovePropW(hwnd, TITLE_PROC);
+            let backdrop = wm::RemovePropW(hwnd, BACKDROP_PROP);
+            if !backdrop.is_null() {
+                wm::DestroyWindow(backdrop);
+            }
         }
         let title = std::mem::transmute::<*mut c_void, wm::WNDPROC>(title);
         wm::CallWindowProcW(title, hwnd, message, wparam, lparam)
@@ -405,6 +572,17 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fullscreen_box_keeps_proportions_on_wide_and_tall_screens() {
+        // 4K 16:9 on 5120x2160 (21:9): 3840x2160 with 640-pixel bars.
+        assert_eq!(fullscreen_box(5120, 2160, 3840, 2160, false), (640, 0, 3840, 2160));
+        // 4K 16:9 on a 3440x1440 ultrawide: 2560x1440 centred.
+        assert_eq!(fullscreen_box(3440, 1440, 3840, 2160, false), (440, 0, 2560, 1440));
+        // 16:9 on 16:10: letterboxed.
+        assert_eq!(fullscreen_box(2560, 1600, 2560, 1440, false), (0, 80, 2560, 1440));
+        assert_eq!(fullscreen_box(5120, 2160, 3840, 2160, true), (0, 0, 5120, 2160));
+    }
 
     extern "system" fn noop(_: u8, _: *mut c_void) {}
 

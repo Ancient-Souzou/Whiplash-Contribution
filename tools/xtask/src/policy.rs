@@ -10,7 +10,7 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 
-// The current translator is about 649 KiB of text; retain size and content checks.
+// The current translator is about 679 KiB of text; retain size and content checks.
 const MAX_FILE_SIZE: usize = 704 * 1024;
 const MAX_ENCODED_RUN: usize = 512;
 
@@ -31,7 +31,14 @@ const ALLOWED_NAMES: &[&str] = &[
 ];
 
 /// Paths explicitly exempted, with a reason. Keep this empty if at all possible.
-const EXCEPTIONS: &[(&str, &str)] = &[(
+const EXCEPTIONS: &[(&str, &str)] = &[
+    ("crates/victory-gpu/src/host/panel-font/DejaVuSansMono-Bold.ttf", "DejaVu 2.37 monospaced dashboard font, unmodified official release; license beside it"),
+    ("crates/victory-gpu/src/host/panel-font/17.bin", "dashboard glyph atlas generated from bundled DejaVu Sans Mono Bold; generator and font license included"),
+    ("crates/victory-gpu/src/host/panel-font/20.bin", "dashboard glyph atlas generated from bundled DejaVu Sans Mono Bold; generator and font license included"),
+    ("crates/victory-gpu/src/host/panel-font/22.bin", "dashboard glyph atlas generated from bundled DejaVu Sans Mono Bold; generator and font license included"),
+    ("crates/victory-gpu/src/host/panel-font/30.bin", "dashboard glyph atlas generated from bundled DejaVu Sans Mono Bold; generator and font license included"),
+    ("crates/victory-gpu/src/host/panel-font/46.bin", "dashboard glyph atlas generated from bundled DejaVu Sans Mono Bold; generator and font license included"),
+(
     "crates/victory-formats/src/bcpack-tables.bin",
     "the BCPack format's constant tables: nothing decodes without them and they cannot be derived (owner's decision, 2026-11-23; docs/asset-policy.md)",
 ),

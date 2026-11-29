@@ -1,31 +1,33 @@
-Refreshed source verification -- 2026-11-28
+Verification of 2026-11-29-refresh-1
 
-Runtime, Rust 1.98.1 + Windows MSVC x64 and Windows SDK:
+Windows, Rust 1.98.1, MSVC x64 tools and Windows SDK:
 - Optimized diag profile, default features: PASS.
-- Optimized diag profile, diagnostics enabled: PASS.
-- Both feature modes passed through the updated Build-Diagnostics.ps1 helper.
-- Runtime --version and --help smoke checks: PASS.
+- Optimized diag profile with diagnostics: PASS.
+- Modified trainer DLL and patcher built through Build-Local.ps1: PASS.
+- No game executable was patched or launched during these checks.
 
-Optional modified trainer:
-- Build-Local.ps1 compiled the freestanding trainer DLL, then the patcher with
-  that mod/config embedded: PASS. No game was patched or launched.
+Targeted shader tests: 8 passed (crosslane filter; 336 others filtered out).
+Detailed output records RX 7900 XTX checks and hardware/WARP pixel-quad work.
+DPP8/DPP8FI summary: 5 passed / 0 failed / 0 skipped.
+ds_swizzle_b32 summary: 6 passed / 0 failed / 0 skipped.
+DPP16 summary: 18 passed / 0 failed / 0 skipped.
+These are shader correctness checks, not independent NVIDIA or gameplay proof.
 
-Source includes the newer local WC_NO_BACK and descriptor-table timing work.
-The Play preset now enables WC_NO_BACK. Default-feature gating fixes are retained.
-Existing unused-code warnings remain. No strict Clippy -D warnings pass, full
-Cargo test-suite pass, Linux/Proton validation or gameplay retest is claimed.
-The diag profile is optimized but differs from the release profile's LTO settings;
-release-profile success is not inferred from the diag-profile checks.
+Dashboard unit tests: 4 passed (letters, rounded corners, painting/log field
+layout, resetting counters). An offline preview with simulated statistics was
+rendered and visually inspected. It is not a screenshot of an actual game run.
+Public glyph tables use the official DejaVu 2.37 Sans Mono Bold font and license.
 
-Launch.ps1 parses cleanly and its settings-only mode was checked with the normal
-preset and WC_NO_BACK disabled. Full game/provider integration was not run here.
-The supplied victory-proton was read only; see PROTON-LAUNCHER-REVIEW.txt.
+Repository tooling tests: 9 passed, including asset policy and documented-switch
+consistency. The privacy gate passes all 370 distributed source files. PowerShell
+helpers parse cleanly and normal/override settings output was checked. Existing unused-code warnings remain. No full workspace test-suite,
+strict Clippy -D warnings, release-profile LTO, Linux/Proton or gameplay pass is
+claimed. Preset experiments require visual/correctness testing in actual scenes.
 
-The new CI gate checks source privacy/hashes and builds both feature modes.
-Existing upstream Clippy/test jobs remain; their success has not been established.
-The old prebuilt ZIP is not a fresh executable of this update. Build this source.
+The original locally built executable and prior prebuilt download are not replaced
+by this source-only publication. Rebuild this source to obtain the updated runtime.
 
-Additional source checks: cargo test --offline --locked -p xtask: 9 passed.
-Removed an obsolete documented RT switch identified by that check.
-Sharing gate: clean tree passes; six synthetic bad-input cases are rejected.
-Provider validation rejects a missing DLL before a game process is launched.
+After folder reorganization: both runtime feature modes rebuilt successfully.
+Moved tooling root detection and all 9 tooling tests pass. Root BAT wrappers
+reference the existing scripts/ helpers. The sharing gate and six synthetic
+rejection cases pass at the new path. Installation links were checked.

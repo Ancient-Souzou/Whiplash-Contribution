@@ -1015,6 +1015,18 @@ pub(crate) struct PreludeUpload {
     on_demand: Option<crate::resource::OnDemand>,
 }
 
+/// Whether a host copy or resolve has written the title's texture `resource`.
+fn is_host_written(resource: usize) -> bool {
+    HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|set| set.contains(&resource))
+}
+
+/// `VICTORY_PRELUDE_RECHECK=0`: a prelude upload is not checked again at
+/// submission for a host write made after its list was recorded. On by
+/// default (a fix), A/B-able.
+fn prelude_recheck() -> bool {
+    crate::toggled!("VICTORY_PRELUDE_RECHECK")
+}
+
 impl PreludeUpload {
     /// The title memory the texture is read from: address and bytes.
     pub(crate) fn memory(&self) -> (usize, usize) {
@@ -1026,6 +1038,30 @@ impl PreludeUpload {
     /// list's prelude must record `CopyTextureRegion` into `self.copy.texture`.
     pub(crate) fn finish_refresh(&self) -> Option<bool> {
         use std::sync::atomic::Ordering::Relaxed;
+        // The host wrote the texture (a bake's copy into it: a character's
+        // baked skin) after this list was recorded, on another recording
+        // thread (`VICTORY_THIN`): its title memory holds what it held before,
+        // often another texture's bytes, and copying it over the host's
+        // contents left them there for good (no later list uploads a
+        // host-written texture): faces as coloured specks for a whole scene.
+        // VIctory-NVIDIA #33 (3f6ba01); `VICTORY_PRELUDE_RECHECK=0`: as before.
+        if prelude_recheck() && is_host_written(self.resource) {
+            static SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = SKIPPED.fetch_add(1, Relaxed) + 1;
+            if n <= 8 || n.is_power_of_two() {
+                // SAFETY: a live texture.
+                let desc = unsafe { self.copy.texture.GetDesc() };
+                tracing::warn!(
+                    n,
+                    resource = format_args!("{:#x}", self.resource),
+                    width = desc.Width,
+                    height = desc.Height,
+                    format = desc.Format.0,
+                    "prelude upload left out: the host wrote the texture after the list that samples it was recorded"
+                );
+            }
+            return None;
+        }
         let Some(first_upload) = claim_upload(&self.staging.uploaded, &self.staging.dirty) else {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexSkipped, 1);

@@ -1,3 +1,6 @@
+> Historical upstream documentation. For this repository use [INSTALL.md](INSTALL.md).
+> The source/config layout and launcher settings below describe the upstream snapshot.
+
 > Historical inherited upstream README. Hardware, timings and status below are not the current contributor snapshot. See README.md.
 
 # VIctory on an RX 7900 XTX
@@ -124,9 +127,9 @@ For PC FSR 4.1.2, set `[paths].fidelityfx_dir` in `victory.toml` or
 `amd_fidelityfx_upscaler_dx12.dll`. Use the DirectX 12 upscaler in
 `Kits/FidelityFX/signedbin`. [AMD FSR SDK 2.4.0](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/v2.4.0/Kits/FidelityFX/signedbin)
 
-`scripts\play.ps1 -Exe <path> -Fsr4K quality` selects 2560×1440 input for
-the retail 1.0.2.1 Series X 4K SDR profile. `balanced` selects 2258×1270
-and `performance` selects 1920×1080. All three output 3840×2160. With
+`scripts\play.ps1 -Exe <path> -Fsr4K quality` selects 2560Ã—1440 input for
+the retail 1.0.2.1 Series X 4K SDR profile. `balanced` selects 2258Ã—1270
+and `performance` selects 1920Ã—1080. All three output 3840Ã—2160. With
 `victory run` directly, set `VICTORY_FSR_4K` to the preset name.
 The log reports the provider at context creation and the actual input and
 output sizes at the first successful temporal dispatch. The title profile
@@ -147,12 +150,12 @@ target\diag\victory.exe warm --used                     # pipelines earlier runs
 ```
 
 Commands, debugging switches and upstream's own description:
-[docs/README-fxceless.md](docs/README-fxceless.md). Every `VICTORY_...` switch is
+[docs/README-fxceless.md](README-fxceless.md). Every `VICTORY_...` switch is
 described in a comment where it is read.
 
 ## What is different here
 
-In short; the reasons and the measurements are in [docs/findings.md](docs/findings.md).
+In short; the reasons and the measurements are in [docs/findings.md](findings.md).
 
 - **List calls are written down, not carried out, on the title's threads**
   (`VICTORY_THIN`): eight threads of ours translate them.
@@ -170,7 +173,7 @@ In short; the reasons and the measurements are in [docs/findings.md](docs/findin
 - **Boats float**: textures that shaders write and the title's CPU reads go back
   to title memory (from fxceless and Geckomacabre, on by default here).
 - **Frame record and replay** with per-pass times and shader variants compared
-  turn by turn ([docs/replay.md](docs/replay.md)).
+  turn by turn ([docs/replay.md](replay.md)).
 
 ## Credits
 
@@ -197,5 +200,5 @@ commits taken from elsewhere name the commit and its author.
 
 ## License
 
-GPL-3.0-or-later, as VIctory. See [LICENSE](LICENSE); the one file that is not
-covered is named in [docs/asset-policy.md](docs/asset-policy.md).
+GPL-3.0-or-later, as VIctory. See [LICENSE](../LICENSE); the one file that is not
+covered is named in [docs/asset-policy.md](asset-policy.md).

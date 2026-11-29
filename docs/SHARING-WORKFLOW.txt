@@ -12,7 +12,7 @@ Sanitized repository update procedure
 6. Recompute docs/SOURCE-MANIFEST.json SHA256 entries for all reviewed files
    except the manifest itself. Refresh PRIVACY-REPORT.json. Do not silently
    approve an unreviewed file just to make its hash pass.
-7. Run Check-Share.ps1; it must pass. Unknown identifiers/secrets still need
+7. Run scripts/Check-Share.ps1; it must pass. Unknown identifiers/secrets still need
    diff review: this static scan cannot guarantee anonymity.
 8. Upload only the reviewed tree. Verify the remote Git tree matches the local
    reviewed snapshot and main points to the intended new commit.

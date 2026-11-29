@@ -27,7 +27,7 @@ target\x86_64-pc-windows-msvc\diag\victory.exe
 Alternatively, open PowerShell in the extracted source folder and run:
 
 ```powershell
-.\Build-Diagnostics.ps1
+.\scripts\Build-Diagnostics.ps1
 ```
 
 Warnings alone do not mean failure. If it fails, copy the **first error** and
@@ -62,7 +62,7 @@ Double-click **Play.bat** and paste these paths when asked:
 Do not add quotes in these prompts. Or, from PowerShell in the source folder:
 
 ```powershell
-.\Launch.ps1 -GameExe "D:\Game\game_scarlett_master.exe" -FidelityFxDir "D:\Whiplash\fidelityfx"
+.\scripts\Launch.ps1 -GameExe "D:\Game\game_scarlett_master.exe" -FidelityFxDir "D:\Whiplash\fidelityfx"
 ```
 
 Replace both example paths with yours. Keep quotes when writing a command.
@@ -70,7 +70,8 @@ Do not enter the old `<your-provider>` or `<your-executable>` placeholders liter
 
 The preset selects Series X, 4K FSR performance output, RT off and no frame
 generation. It enables the unaligned-list fix, foliage workaround and experimental
-write-combined copy-back optimization. This differs from the project's
+write-combined copy-back optimization. It requests a 16.667 ms frame interval,
+which does not guarantee 60 FPS. This differs from the project's
 1440p/RT-on research target. Use the same preset for meaningful comparisons.
 
 The launcher clears inherited VICTORY settings for this run, applies
@@ -83,7 +84,7 @@ folder outside the source repository and never upload it.
 Print preset settings without launching or revealing your game/provider paths:
 
 ```powershell
-.\Launch.ps1 -ShowSettings
+.\scripts\Launch.ps1 -ShowSettings
 ```
 
 For a controlled comparison, add `-NoWcNoBack` to the same launch command to
@@ -95,20 +96,34 @@ The original local Run Test.bat harness is not distributed: it has local paths,
 capture locations and changing A/B experiments. The inherited `scripts/play.ps1`
 is historical; use root Play.bat or Launch.ps1 for this shared preset.
 
+## Dashboard and optional presentation
+
+**F1** shows/hides the dashboard. **Delete** resets its statistics. Gameplay
+averages can wait for loading/settling to finish; an initial waiting indicator is
+not an error. Placement, scale and logging controls are described in the source
+and [change notes](UPDATE-2026-11-29.md). Fullscreen stretch is enabled by
+the Play preset. Splash-display code is included, but no local splash artwork or
+music is packaged. Automatic start is off; press the game's start button manually.
+
+The current preset includes experimental reflection/RT-work settings. In
+particular, selective posed-work skipping and the disabled texture prelude
+re-check need more visual testing. Check water, characters, distant objects and
+texture detail; report regressions along with the source/preset hashes.
+
 ## Optional build options
 
 ```powershell
 # Without diagnostics; still writes to the diag output folder:
-.\Build-Diagnostics.ps1 -NoDiagnostics
+.\scripts\Build-Diagnostics.ps1 -NoDiagnostics
 
 # Release profile; select the corresponding output when launching:
-.\Build-Diagnostics.ps1 -Profile release
-.\Launch.ps1 -Build release -GameExe "D:\Game\game_scarlett_master.exe" -FidelityFxDir "D:\Whiplash\fidelityfx"
+.\scripts\Build-Diagnostics.ps1 -Profile release
+.\scripts\Launch.ps1 -Build release -GameExe "D:\Game\game_scarlett_master.exe" -FidelityFxDir "D:\Whiplash\fidelityfx"
 ```
 
 `-Offline` works only after dependencies/toolchain are available. Select a separate
 reviewed executable using `-VictoryExe "D:\Build\victory.exe"`.
-For the optional trainer see [trainer/README.md](trainer/README.md). The runtime
+For the optional trainer see [trainer/README.md](../trainer/README.md). The runtime
 build and Play helpers never compile it or patch the game.
 
 ## Troubleshooting
@@ -172,3 +187,8 @@ One 16 GB test showed substantial memory pressure and multi-second frames. This
 is not a verified minimum-RAM requirement or proof of a leak. Report exact Proton,
 Linux/Mesa and runtime commit versions, hardware, profile settings, resolution,
 scene, frame time, RAM/swap/VRAM. Redact personal paths and credentials in logs.
+
+The repository layout groups helpers under scripts/, guides under docs/, example
+configuration under presets/, and maintenance code under tools/. Build.bat and
+Play.bat remain at the repository root; the Proton launcher still finds Cargo.toml
+and target outputs there. For older shell commands, use the new scripts/ paths.

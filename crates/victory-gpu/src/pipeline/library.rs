@@ -442,10 +442,28 @@ const EARLY_FILE: &str = "early-pipelines.txt";
 /// Title pipelines listed for an early start, at most.
 const EARLY_MAX: usize = 100_000;
 
+/// Whether the host's pipeline library is used at all. On by default;
+/// `VICTORY_LIBRARY=0`: every pipeline is created with the plain call and
+/// only the driver's own cache keeps it between runs (a test, 2026-11-28:
+/// on this Radeon the library holds 80 bytes a pipeline beside its name,
+/// 1.2 MB for 8,415, so the compiled code is in the driver's cache either
+/// way, and a load through such an entry may be no faster than a create;
+/// xcl `f33df5a7` leaves the library off on AMD for that reason). With it
+/// off nothing is saved: the library's file, the early list and the slow
+/// list stay as the last run with it left them, and are still read.
+fn kept() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY").is_none_or(|v| v != "0"))
+}
+
 fn library() -> Option<&'static Library> {
     static LIBRARY: OnceLock<Option<Library>> = OnceLock::new();
     LIBRARY
         .get_or_init(|| {
+            if !kept() {
+                tracing::warn!("VICTORY_LIBRARY=0: no host pipeline library; every pipeline is created, the driver's own cache alone keeps them");
+                return None;
+            }
             let _opening = crate::timeline::span("pipeline: open the host pipeline library");
             let device = crate::host::host()?.device.cast::<ID3D12Device1>().ok()?;
             let blob = DIR.get().map_or(Blob::None, |d| Blob::of(d));

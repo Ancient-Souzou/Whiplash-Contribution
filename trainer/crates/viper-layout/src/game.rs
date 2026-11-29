@@ -924,6 +924,22 @@ pub const AIM_ACCURACY_MAX_REDIRECT: Redirect = Redirect {
     len: AIM_SPREAD_LEN,
     export: AIM_ACCURACY_MAX_EXPORT,
 };
+site!(
+    /// `void AimCamControl_Update(ctl*, const float4* input)` (ctl = camera +0x1250): the aim
+    /// camera's per-frame turn. Called once a frame from 0x14420A0E0, whose input is
+    /// (value + extra) x scale per axis: heading ([ctl+0x48] + [ctl+0x50]) x [ctl+0x4C], pitch
+    /// ([ctl+0x1E8] + [ctl+0x1F0]) x [ctl+0x1EC]. The values are last frame's angles; the extras
+    /// carry the firing climb (seen 2026-11-29 02:47: stick delta [ctl+0xA70] zero while the
+    /// pitch rose 0.02 -> 0.43 rad). The function then adds the stick (0x1408F3960) and stores
+    /// the result at [ctl+0x1C40]. First 6 bytes `push r15; push r14; push rsi; push rdi`.
+    AIM_CAM_UPDATE, 0x008F_36C0, [0x41 0x57 0x41 0x56 0x56 0x57 0x55 0x53 0x48 0x81 0xec 0x88 0x00 0x00 0x00 0x4c 0x8d 0x7c 0x24 0x60 0xc5 0xf8 0x57 0xc0]);
+pub const AIM_CAM_EXPORT: &str = "viper_aim_cam_hook";
+pub const AIM_CAM_LEN: u8 = 6;
+pub const AIM_CAM_REDIRECT: Redirect = Redirect {
+    site: AIM_CAM_UPDATE,
+    len: AIM_CAM_LEN,
+    export: AIM_CAM_EXPORT,
+};
 /// In the weapon manager component ([`PED_WEAPON_MGR_COMPONENT`]): `f32` recoil, 0..1 (the bloom).
 pub const WEAPON_MGR_RECOIL: usize = 0x15A8;
 
@@ -1078,5 +1094,5 @@ pub const SUPPORTED: Build = Build {
             target: CPED_SET_HEADING,
         },
     ],
-    redirects: &[AIM_SPREAD_REDIRECT, AIM_RECOVERY_REDIRECT, AIM_ACCURACY_MIN_REDIRECT, AIM_ACCURACY_MAX_REDIRECT],
+    redirects: &[AIM_SPREAD_REDIRECT, AIM_RECOVERY_REDIRECT, AIM_ACCURACY_MIN_REDIRECT, AIM_ACCURACY_MAX_REDIRECT, AIM_CAM_REDIRECT],
 };

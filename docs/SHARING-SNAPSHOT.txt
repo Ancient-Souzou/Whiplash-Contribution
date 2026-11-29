@@ -1,14 +1,16 @@
-Current sharing snapshot: 2026-11-28-refresh-1
+Sharing snapshot: 2026-11-29-refresh-1
 
-This update refreshes the prior sanitized runtime/trainer source snapshot with
-new local memory/profiling work, diagnostics feature-gating fixes, newer trainer
-source, portable launch/build helpers and beginner documentation.
+Current runtime, dashboard and modified trainer source captured from the active
+local project. Selected local runtime executable timestamp: 2026-11-29T03:03:50.364261-06:00.
+That executable is provenance only and is NOT distributed by this source update.
 
-Original working source, game/provider files, saves and Git history were not edited.
-A separate sharing tree is reviewed, scanned and hashed before every upload.
-No new executable or tester's raw log is included. The earlier sanitized 11:30
-prebuilt download remains a separate historical snapshot, not this update's build.
-See BUILD-VERIFICATION.txt, PRIVACY-REPORT.json and SHARING-WORKFLOW.txt.
+Existing portable build/Play helpers, privacy gate, licenses and documentation
+are retained. Four default-feature compatibility guards from the earlier sharing
+update are reapplied. The dashboard glyph tables are regenerated from bundled
+DejaVu Sans Mono Bold, rather than redistributing a local system-font dependency.
+The original runtime/trainer working trees, binaries and saves are not modified.
 
-Public upstream attribution and original licenses remain. The source-only local
-Git snapshot uses neutral contributor metadata; GitHub account identity is separate.
+Private splash pictures/music, game/provider files, test artifacts, raw logs,
+original Git metadata/history and trainer publisher/store/keys are excluded.
+The source copies remained stable during capture. This is not an attestation
+that a compiled executable is byte-for-byte reproducible from these sources.
